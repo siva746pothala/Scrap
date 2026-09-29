@@ -6573,11 +6573,7 @@ const ScrapApp = {
           };
 
           window.pendingScrollToElementId = elementId;
-          ScrapFirebase.elements[elementId] = metadata;
-          ScrapFirebase.saveLocalRoomData(this.currentRoomId, 'elements', ScrapFirebase.elements);
-          if (ScrapFirebase.onElementsUpdateCallback) {
-            ScrapFirebase.onElementsUpdateCallback(ScrapFirebase.elements);
-          }
+          await ScrapFirebase.saveElement(this.currentRoomId, elementId, metadata);
 
           if (window.ScrapCanvas && typeof ScrapCanvas.checkFirstPhotoTip === 'function') {
             setTimeout(() => ScrapCanvas.checkFirstPhotoTip(ScrapCanvas.elements), 150);

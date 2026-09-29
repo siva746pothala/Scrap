@@ -2664,6 +2664,9 @@ const ScrapCanvas = {
               loader.innerHTML = '<span class="animate-pulse text-amber-300">Syncing... ⏳</span>';
               loader.onclick = null;
               loader.ontouchstart = null;
+              if (window.ScrapFirebase && typeof window.ScrapFirebase.flushPendingSyncQueue === 'function') {
+                window.ScrapFirebase.flushPendingSyncQueue().catch(console.error);
+              }
               this.decryptAndDisplayImage(id, encryptedDataOrFileId, container);
             };
             loader.onclick = handleManualSyncTap;

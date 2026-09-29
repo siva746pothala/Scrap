@@ -200,7 +200,7 @@ const ScrapFirebase = {
       this.onElementsUpdateCallback(this.elements);
     }
 
-    this.debounceSync();
+    this.syncBoardToPocketBase().catch(console.error);
   },
 
   async saveConnection(roomId, connectionId, data) {
@@ -351,6 +351,7 @@ const ScrapFirebase = {
     if (this.elements) {
       for (const [key, el] of Object.entries(this.elements)) {
         if (!el) continue;
+        if (el._pendingFileName) continue; // Delay broadcasting to User 2 until 100% finished uploading to R2
         const { _decryptedDataUrl, ...cleanEl } = el;
         sanitizedElements[key] = cleanEl;
       }
@@ -387,7 +388,7 @@ const ScrapFirebase = {
       // Clear _isPendingSync flags upon successful server acknowledgement
       let elementsChanged = false;
       for (const el of Object.values(this.elements)) {
-        if (el && el._isPendingSync) {
+        if (el && el._isPendingSync && !el._pendingFileName) {
           delete el._isPendingSync;
           elementsChanged = true;
         }
@@ -518,7 +519,7 @@ const ScrapFirebase = {
           if (deletedTime > 0 && Date.now() - deletedTime < 30000) {
             continue;
           }
-          if (localEl && localEl._isPendingSync) {
+          if (localEl && (localEl._isPendingSync || localEl._pendingFileName)) {
             mergedElements[id] = localEl;
             hasPendingLocalItems = true;
           } else {
@@ -599,6 +600,7 @@ const ScrapFirebase = {
     const dateStr = window.ScrapApp.currentDate || new Date().toISOString().split('T')[0];
     this.loadBoardFromPocketBase(dateStr).catch(console.error);
     this.startPeriodicBoardSync();
+    this.flushPendingSyncQueue().catch(console.error);
 
     // Re-fetch latest board state whenever PocketBase Realtime connects or reconnects
     if (window.pb && window.pb.realtime && typeof window.pb.realtime.subscribe === 'function') {
