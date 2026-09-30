@@ -97,6 +97,12 @@ const ScrapApp = {
     const localTheme = localStorage.getItem('scrap_theme');
     if (localTheme) return localTheme;
 
+    // Auto-restore 'custom' theme if local custom image fingerprint exists
+    if (localStorage.getItem('scrap_custom_bg_fingerprint')) {
+      localStorage.setItem('scrap_theme', 'custom');
+      return 'custom';
+    }
+
     // Auto-restore 'custom' theme if user has custom_bg or encrypted_custom_bg on PocketBase server after app reinstall
     const user = window.pb && pb.authStore.isValid && pb.authStore.model;
     if (user && (user.custom_bg || user.encrypted_custom_bg)) {
@@ -105,8 +111,54 @@ const ScrapApp = {
     }
     return 'cyberpunk';
   },
-  async resolveCustomBgUrl(user) {
+  async resolveCustomBgUrl(userArg) {
+    // 1. Instant zero-delay load from ScrapStorage (SharedPreferences / Native Storage)
+    if (window.ScrapStorage && typeof ScrapStorage.get === 'function') {
+      try {
+        const cachedUrl = await ScrapStorage.get('scrap_custom_bg_data_url');
+        if (cachedUrl && typeof cachedUrl === 'string' && cachedUrl.startsWith('data:')) {
+          return cachedUrl;
+        }
+      } catch (err) {
+        console.warn('[Custom BG Cache Error]:', err);
+      }
+    }
+
+    const cacheFileName = 'custom_bg_active.cache';
+    if (window.ScrapDrive) {
+      try {
+        const cachedBuf = await ScrapDrive.readLocalCacheFile(cacheFileName);
+        if (cachedBuf && window.ScrapCrypto) {
+          const base64 = ScrapCrypto.arrayBufferToBase64(cachedBuf);
+          const dataUrl = `data:image/jpeg;base64,${base64}`;
+          if (window.ScrapStorage && typeof ScrapStorage.set === 'function') {
+            ScrapStorage.set('scrap_custom_bg_data_url', dataUrl).catch(() => {});
+          }
+          return dataUrl;
+        }
+      } catch (_) {}
+    }
+
+    let user = userArg || (window.pb && pb.authStore.isValid && pb.authStore.model);
+
+    // 2. Fetch fresh user record from PocketBase server if model is stale or missing custom_bg fields
+    if ((!user || (!user.encrypted_custom_bg && !user.custom_bg)) && window.pb && pb.authStore.isValid && pb.authStore.model) {
+      try {
+        const freshUser = await pb.collection('users').getOne(pb.authStore.model.id);
+        if (freshUser) {
+          user = freshUser;
+          if (typeof pb.authStore.save === 'function') {
+            pb.authStore.save(pb.authStore.token, freshUser);
+          }
+        }
+      } catch (err) {
+        console.warn('[Custom BG] User record fetch error:', err);
+      }
+    }
+
     if (!user) return '';
+
+    // 3. Fetch & Decrypt freshly from server if missing from cache
     let url = user.custom_bg ? `https://api.myscrapmemories.com/api/files/users/${user.id}/${user.custom_bg}` : '';
     if (user.encrypted_custom_bg && window.ScrapCrypto && typeof ScrapCrypto.decryptText === 'function') {
       try {
@@ -116,9 +168,15 @@ const ScrapApp = {
           const decBg = await ScrapCrypto.decryptText(user.encrypted_custom_bg, cryptoKey);
           if (decBg && decBg.startsWith('data:')) {
             url = decBg;
+            if (window.ScrapStorage && typeof ScrapStorage.set === 'function') {
+              await ScrapStorage.set('scrap_custom_bg_data_url', url);
+              await ScrapStorage.set('scrap_theme', 'custom');
+            }
           }
         }
-      } catch (_) { }
+      } catch (err) {
+        console.error('[Custom BG Decrypt Failure]:', err);
+      }
     }
     return url;
   },
@@ -140,23 +198,15 @@ const ScrapApp = {
     }
     return avatarUrl;
   },
-  applyTheme(theme) {
+  async applyTheme(theme) {
     const activeTheme = theme || this.getSavedTheme();
-    document.body.classList.remove('theme-cyberpunk', 'theme-classical', 'theme-vaporwave', 'theme-matrix', 'theme-retro', 'theme-light', 'theme-custom');
-    document.body.classList.add(`theme-${activeTheme}`);
-
     let styleEl = document.getElementById('custom-theme-style');
+
     if (activeTheme === 'custom') {
       const user = window.pb && pb.authStore.isValid && pb.authStore.model;
-      const plainBg = user && user.custom_bg
-        ? `https://api.myscrapmemories.com/api/files/users/${user.id}/${user.custom_bg}`
-        : '';
+      const bgUrl = await this.resolveCustomBgUrl(user);
 
-      const updateBgCss = (bgUrl) => {
-        if (!bgUrl) {
-          if (styleEl) styleEl.remove();
-          return;
-        }
+      if (bgUrl) {
         if (!styleEl) {
           styleEl = document.createElement('style');
           styleEl.id = 'custom-theme-style';
@@ -168,24 +218,31 @@ const ScrapApp = {
             background-size: cover !important;
             background-position: center !important;
             background-repeat: no-repeat !important;
+            background-attachment: fixed !important;
           }
+          body.theme-custom #screen-dashboard,
+          body.theme-custom #screen-gateway,
+          body.theme-custom #screen-canvas,
           body.theme-custom .cyber-grid-bg {
             background-color: transparent !important;
           }
+          body.theme-custom #screen-capture,
+          body.theme-custom #modal-inapp-qr-scanner {
+            background-color: #000000 !important;
+            background-image: none !important;
+          }
         `;
-      };
-
-      // Set fallback plain URL immediately for fast rendering
-      updateBgCss(plainBg);
-
-      // Asynchronously decrypt custom theme image if encrypted payload is available
-      if (user && user.encrypted_custom_bg) {
-        this.resolveCustomBgUrl(user).then(decryptedUrl => {
-          if (decryptedUrl) updateBgCss(decryptedUrl);
-        }).catch(() => { });
+        document.body.classList.remove('theme-cyberpunk', 'theme-classical', 'theme-vaporwave', 'theme-matrix', 'theme-retro', 'theme-light');
+        document.body.classList.add('theme-custom');
+      } else {
+        if (styleEl) styleEl.remove();
+        document.body.classList.remove('theme-custom');
+        document.body.classList.add('theme-cyberpunk');
       }
     } else {
       if (styleEl) styleEl.remove();
+      document.body.classList.remove('theme-cyberpunk', 'theme-classical', 'theme-vaporwave', 'theme-matrix', 'theme-retro', 'theme-light', 'theme-custom');
+      document.body.classList.add(`theme-${activeTheme}`);
     }
   },
   applyEdgeGlow() {
@@ -913,11 +970,36 @@ const ScrapApp = {
       gatewayEl.classList.add('hidden');
     }
 
+    // Read theme preference from SharedPreferences (survives app minimize/memory clear)
+    if (window.ScrapStorage && typeof ScrapStorage.get === 'function') {
+      try {
+        const prefTheme = await ScrapStorage.get('scrap_theme');
+        if (prefTheme) {
+          localStorage.setItem('scrap_theme', prefTheme);
+        }
+      } catch (_) {}
+    }
+
     // Initialize Theme
     const activeTheme = this.getSavedTheme();
-    this.applyTheme(activeTheme);
+    await this.applyTheme(activeTheme);
     this.applyEdgeGlow();
     this.applyRoboTheme();
+
+    // Refresh user auth token & profile model from PocketBase server on startup
+    if (window.pb && pb.authStore && pb.authStore.isValid) {
+      pb.collection('users').authRefresh().then(async refreshed => {
+        if (refreshed && refreshed.record) {
+          if (typeof pb.authStore.save === 'function') {
+            pb.authStore.save(pb.authStore.token, refreshed.record);
+          }
+          if (refreshed.record.custom_bg || refreshed.record.encrypted_custom_bg || localStorage.getItem('scrap_custom_bg_fingerprint')) {
+            localStorage.setItem('scrap_theme', 'custom');
+            await this.applyTheme('custom');
+          }
+        }
+      }).catch(() => {});
+    }
 
     // Initialize Drive module sandbox database
     await ScrapDrive.initialize();
@@ -1857,7 +1939,7 @@ const ScrapApp = {
       }
 
       console.log('[ScrapApp] Transitioning to screen-dashboard...');
-      this.applyTheme(this.getSavedTheme());
+      await this.applyTheme(this.getSavedTheme());
       this.applyEdgeGlow();
       this.applyRoboTheme();
 
@@ -2488,6 +2570,7 @@ const ScrapApp = {
         if (window.pb) {
           pb.authStore.clear();
         }
+        localStorage.removeItem('scrap_custom_bg_fingerprint');
 
         const canvasWorkspace = document.getElementById('canvas-workspace');
         if (canvasWorkspace) {
@@ -2824,7 +2907,13 @@ const ScrapApp = {
               uploadBtn.textContent = 'UPLOADING... ⏳';
               uploadBtn.disabled = true;
 
-              await ScrapFirebase.uploadUserCustomBg(file);
+              const dataUrl = await ScrapFirebase.uploadUserCustomBg(file);
+              if (dataUrl && window.ScrapStorage && typeof ScrapStorage.set === 'function') {
+                try {
+                  await ScrapStorage.set('scrap_custom_bg_data_url', dataUrl);
+                  await ScrapStorage.set('scrap_theme', 'custom');
+                } catch (_) {}
+              }
 
               uploadBtn.textContent = 'CHANGE IMAGE 📷';
               uploadBtn.disabled = false;
@@ -4279,7 +4368,6 @@ const ScrapApp = {
                   const currentEl = ScrapFirebase.elements[elementId] || voiceElement;
                   currentEl.audioFileId = uploadResult.id;
                   delete currentEl._pendingFileName;
-                  delete currentEl._isPendingSync;
                   await ScrapFirebase.saveElement(this.currentRoomId, elementId, currentEl);
                 }
               })
@@ -6588,7 +6676,6 @@ const ScrapApp = {
                 const currentEl = ScrapFirebase.elements[elementId] || metadata;
                 currentEl.fileId = uploadResult.id;
                 delete currentEl._pendingFileName;
-                delete currentEl._isPendingSync;
                 await ScrapFirebase.saveElement(this.currentRoomId, elementId, currentEl);
                 console.log(`[Upload] Photo upload succeeded for ${elementId}`);
               }
@@ -6741,7 +6828,6 @@ const ScrapApp = {
             const currentEl = ScrapFirebase.elements[elementId] || videoElement;
             currentEl.videoFileId = uploadResult.id;
             delete currentEl._pendingFileName;
-            delete currentEl._isPendingSync;
             await ScrapFirebase.saveElement(this.currentRoomId, elementId, currentEl);
           }
         })

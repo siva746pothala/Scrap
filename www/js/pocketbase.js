@@ -395,6 +395,9 @@ const ScrapFirebase = {
       }
       if (elementsChanged) {
         this.saveLocalRoomData(this.roomId, 'elements', this.elements);
+        if (this.onElementsUpdateCallback) {
+          this.onElementsUpdateCallback(this.elements);
+        }
       }
 
       this.syncRetryCount = 0;
@@ -606,7 +609,9 @@ const ScrapFirebase = {
     if (window.pb && window.pb.realtime && typeof window.pb.realtime.subscribe === 'function') {
       window.pb.realtime.subscribe('PB_CONNECT', () => {
         if (this.roomId === roomId && this.roomSubscriptionToken === subscriptionToken) {
-          console.log('[PocketBase Realtime] PB_CONNECT event. Re-syncing board state...');
+          console.log('[PocketBase Realtime] PB_CONNECT event. Resetting retry counters and re-flushing queue...');
+          this.syncRetryCount = 0;
+          this.flushPendingSyncQueue().catch(console.error);
           const currentBoardDate = (window.ScrapApp && window.ScrapApp.currentDate) || new Date().toISOString().split('T')[0];
           this.loadBoardFromPocketBase(currentBoardDate).catch(console.error);
         }
@@ -1501,10 +1506,14 @@ const ScrapFirebase = {
     }
 
     const updatedRecord = await pb.collection('users').update(pb.authStore.model.id, formData);
-    if (updatedRecord.encrypted_avatar) {
-      pb.authStore.model.encrypted_avatar = updatedRecord.encrypted_avatar;
+    if (updatedRecord) {
+      if (typeof pb.authStore.save === 'function') {
+        pb.authStore.save(pb.authStore.token, updatedRecord);
+      } else {
+        pb.authStore.model = { ...pb.authStore.model, ...updatedRecord };
+      }
     }
-    return dataUrl || updatedRecord.encrypted_avatar;
+    return dataUrl || (updatedRecord && updatedRecord.encrypted_avatar);
   },
 
   async uploadUserCustomBg(file) {
@@ -1533,10 +1542,30 @@ const ScrapFirebase = {
     }
 
     const updatedRecord = await pb.collection('users').update(pb.authStore.model.id, formData);
-    if (updatedRecord.encrypted_custom_bg) {
-      pb.authStore.model.encrypted_custom_bg = updatedRecord.encrypted_custom_bg;
+    if (updatedRecord) {
+      if (typeof pb.authStore.save === 'function') {
+        pb.authStore.save(pb.authStore.token, updatedRecord);
+      } else {
+        pb.authStore.model = { ...pb.authStore.model, ...updatedRecord };
+      }
+      if (dataUrl && window.ScrapDrive && window.ScrapCrypto) {
+        try {
+          const cacheFileName = 'custom_bg_active.cache';
+          const base64Data = dataUrl.split(',')[1] || dataUrl;
+          const buf = ScrapCrypto.base64ToArrayBuffer(base64Data);
+          await ScrapDrive.writeLocalCacheFile(cacheFileName, buf);
+          const serverFingerprint = updatedRecord.encrypted_custom_bg || updatedRecord.custom_bg || updatedRecord.updated || '';
+          if (window.ScrapStorage && typeof ScrapStorage.set === 'function') {
+            await ScrapStorage.set('scrap_custom_bg_fingerprint', serverFingerprint);
+            await ScrapStorage.set('scrap_theme', 'custom');
+          } else {
+            localStorage.setItem('scrap_custom_bg_fingerprint', serverFingerprint);
+            localStorage.setItem('scrap_theme', 'custom');
+          }
+        } catch (_) {}
+      }
     }
-    return dataUrl || updatedRecord.encrypted_custom_bg;
+    return dataUrl || (updatedRecord && updatedRecord.encrypted_custom_bg);
   },
 
   broadcastAlert(roomId, type, message) {
@@ -1553,11 +1582,13 @@ const ScrapFirebase = {
   },
 
   async flushPendingSyncQueue() {
+    if (this._isFlushingQueue) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       console.log('[ScrapSync] Network is offline. Pausing queue flush.');
       return;
     }
 
+    this._isFlushingQueue = true;
     this.syncRetryCount = 0;
 
     // Scan elements for pending media binary uploads to Cloudflare R2
@@ -1574,7 +1605,6 @@ const ScrapFirebase = {
               if (el.type === 'voice' || el.type === 'music') el.audioFileId = uploadRes.id;
               if (el.type === 'video') el.videoFileId = uploadRes.id;
               delete el._pendingFileName;
-              delete el._isPendingSync;
               updatedMedia = true;
             }
           }
@@ -1584,23 +1614,28 @@ const ScrapFirebase = {
       }
     }
 
-    if (updatedMedia) {
-      this.saveLocalRoomData(this.roomId, 'elements', this.elements);
-      if (this.onElementsUpdateCallback) {
-        this.onElementsUpdateCallback(this.elements);
+    try {
+      if (updatedMedia) {
+        this.saveLocalRoomData(this.roomId, 'elements', this.elements);
+        if (this.onElementsUpdateCallback) {
+          this.onElementsUpdateCallback(this.elements);
+        }
       }
-    }
 
-    this.syncBoardToPocketBase().catch(console.error);
+      await this.syncBoardToPocketBase().catch(console.error);
+    } finally {
+      this._isFlushingQueue = false;
+    }
   }
 };
 
 window.ScrapFirebase = ScrapFirebase;
 
 if (typeof window !== 'undefined') {
-  window.addEventListener('online', () => {
-    console.log('[ScrapNetwork] Network connection restored! Flushing pending sync queue & re-syncing board...');
+  const handleNetworkRecovery = () => {
+    console.log('[ScrapNetwork] Network activity / recovery detected! Triggering instant queue flush...');
     if (window.ScrapFirebase) {
+      window.ScrapFirebase.syncRetryCount = 0;
       if (typeof window.ScrapFirebase.flushPendingSyncQueue === 'function') {
         window.ScrapFirebase.flushPendingSyncQueue();
       }
@@ -1609,5 +1644,11 @@ if (typeof window !== 'undefined') {
         window.ScrapFirebase.loadBoardFromPocketBase(dateStr).catch(console.error);
       }
     }
+  };
+
+  window.addEventListener('online', handleNetworkRecovery);
+  window.addEventListener('focus', handleNetworkRecovery);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) handleNetworkRecovery();
   });
 }

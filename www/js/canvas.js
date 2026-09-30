@@ -2374,7 +2374,7 @@ const ScrapCanvas = {
         badgeEl.className = 'sync-status-badge absolute -top-2 -right-2 z-40 pointer-events-none transition-all duration-300';
         domEl.appendChild(badgeEl);
       }
-      badgeEl.innerHTML = `<span class="bg-[#120921]/90 text-yellow-400 border border-yellow-400/50 w-5 h-5 rounded-full text-[10px] flex items-center justify-center shadow-lg animate-pulse" title="Pending Sync (Saved locally)">🕒</span>`;
+      badgeEl.innerHTML = `<span class="bg-[#120921]/90 text-cyan-400 border border-cyan-400/50 w-5 h-5 rounded-full text-[10px] flex items-center justify-center shadow-lg animate-pulse" title="Uploading... (Saved locally)">📤</span>`;
       badgeEl.classList.remove('hidden', 'opacity-0');
     } else if (badgeEl) {
       badgeEl.innerHTML = '';
