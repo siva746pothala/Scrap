@@ -1,0 +1,1254 @@
+package com.memories.scrap
+
+import android.content.Context
+import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
+
+class MitravaStore(context: Context) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("mitrava_native_cache", Context.MODE_PRIVATE)
+
+    var userName by mutableStateOf(prefs.getString("user_name", "") ?: "")
+    var userEmail by mutableStateOf(prefs.getString("user_email", "") ?: "")
+    var userPhotoUri by mutableStateOf(prefs.getString("user_photo_uri", null)?.let { Uri.parse(it) })
+    var userId by mutableStateOf(prefs.getString("user_id", "") ?: "")
+    var pbAuthToken by mutableStateOf(prefs.getString("pb_auth_token", "") ?: "")
+    var isGuest by mutableStateOf(prefs.getBoolean("is_guest", true))
+    val hasValidSession: Boolean
+        get() = pbAuthToken.isNotBlank() && !isGuest
+    var darkTheme by mutableStateOf(prefs.getBoolean("dark_theme", true))
+    var activeSpaceId by mutableStateOf("")
+    var pbConnected by mutableStateOf(true)
+    var r2Status by mutableStateOf("Idle (R2 Ready)")
+    var useAdMob by mutableStateOf(false)
+    var fcmStatus by mutableStateOf("FCM Ready (mitrava_push)")
+    var lastDeepLinkCode by mutableStateOf<String?>(null)
+    private var nextId by mutableIntStateOf(100)
+
+    val spaces = mutableStateListOf<SpaceRoom>()
+
+    val spaceItems = mutableStateMapOf<String, SnapshotStateList<CanvasItem>>()
+
+    val spaceConnections = mutableStateMapOf<String, SnapshotStateList<CanvasConnection>>()
+
+    val pendingSyncQueue = mutableStateListOf<SyncQueueEntry>()
+    val blocklist = mutableStateListOf<String>()
+    val capturedGallery = mutableStateListOf<Uri>()
+
+    fun activeSpace(): SpaceRoom =
+        spaces.firstOrNull { it.id == activeSpaceId }
+            ?: spaces.firstOrNull()
+            ?: SpaceRoom("empty", "No Active Space", "", emptyList())
+
+    fun itemsForActiveSpace(): SnapshotStateList<CanvasItem> =
+        spaceItems.getOrPut(activeSpaceId) { mutableStateListOf() }
+
+    fun connectionsForActiveSpace(): SnapshotStateList<CanvasConnection> =
+        spaceConnections.getOrPut(activeSpaceId) { mutableStateListOf() }
+
+    fun saveProfile(
+        name: String,
+        guest: Boolean,
+        email: String = userEmail,
+        token: String = pbAuthToken,
+        id: String = userId
+    ) {
+        userName = name.trim()
+        userEmail = email.trim()
+        pbAuthToken = token
+        userId = id
+        isGuest = guest
+        prefs.edit()
+            .putString("user_name", userName)
+            .putString("user_email", userEmail)
+            .putString("pb_auth_token", pbAuthToken)
+            .putString("user_id", userId)
+            .putBoolean("is_guest", guest)
+            .apply()
+    }
+
+    fun updateUserPhoto(uri: Uri) {
+        appContext.filesDir.listFiles { _, name -> name.startsWith("user_avatar") && name.endsWith(".jpg") }
+            ?.forEach { it.delete() }
+        val localFile = java.io.File(appContext.filesDir, "user_avatar_${System.currentTimeMillis()}.jpg")
+        val savedUri = runCatching {
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                localFile.outputStream().use { output -> input.copyTo(output) }
+            }
+            Uri.fromFile(localFile)
+        }.getOrElse { uri }
+        userPhotoUri = savedUri
+        prefs.edit().putString("user_photo_uri", savedUri.toString()).apply()
+        if (userId.isNotBlank() && pbAuthToken.isNotBlank()) {
+            compressAvatarUnderLimit(localFile)?.let { bytes ->
+                MitravaBackend.uploadPocketBaseFile("users", userId, "avatar", "avatar.jpg", bytes, pbAuthToken)
+            }
+        }
+    }
+
+    fun signOut() {
+        pbAuthToken = ""
+        isGuest = true
+        prefs.edit().remove("pb_auth_token").putBoolean("is_guest", true).apply()
+    }
+
+    fun clearAllAuthCache() {
+        userName = ""
+        userEmail = ""
+        userId = ""
+        pbAuthToken = ""
+        isGuest = true
+        spaces.clear()
+        spaceItems.clear()
+        spaceConnections.clear()
+        prefs.edit().clear().apply()
+    }
+
+    fun deleteAccount() {
+        val currentUserId = userId
+        val currentToken = pbAuthToken
+        spaces.toList().forEach { space ->
+            MitravaBackend.deletePocketBaseRecord("boards", space.id, currentToken)
+            MitravaBackend.deleteR2Object("rooms/${space.id}/")
+        }
+        if (currentUserId.isNotBlank()) {
+            MitravaBackend.deleteR2Object("users/$currentUserId/")
+            MitravaBackend.deletePocketBaseRecord("users", currentUserId, currentToken)
+        }
+        clearAllAuthCache()
+    }
+
+    fun toggleTheme(dark: Boolean) {
+        darkTheme = dark
+        prefs.edit().putBoolean("dark_theme", dark).apply()
+    }
+
+    fun createSpace(name: String): SpaceRoom {
+        val id = "space-${nextId++}"
+        val code = "MITRA-${(1000..9999).random()}"
+        val today = java.text.SimpleDateFormat("MMM dd, yyyy", java.util.Locale.getDefault())
+            .format(java.util.Date())
+        val creatorKey = userId.ifBlank { userName.ifBlank { "You" } }
+        val room = SpaceRoom(
+            id = id,
+            name = name.trim(),
+            inviteCode = code,
+            ownerId = userId,
+            members = listOf(SpaceMember(creatorKey, "✨ Ready", true)),
+            createdDate = today
+        )
+        spaces.add(room)
+        spaceItems[id] = mutableStateListOf()
+        spaceConnections[id] = mutableStateListOf()
+        val pbDate = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }.format(java.util.Date())
+        val payload = org.json.JSONObject().apply {
+            put("title", room.name)
+            if (userId.isNotBlank()) put("user", userId)
+            put("board_date", pbDate)
+            put("members", org.json.JSONArray().apply { put(creatorKey) })
+            put("board_state", org.json.JSONObject().apply {
+                put("elements", org.json.JSONObject())
+                put("connections", org.json.JSONObject())
+            })
+        }.toString()
+        MitravaBackend.postPocketBaseRecord(
+            collection = "boards",
+            jsonPayload = payload,
+            authToken = pbAuthToken,
+            onError = { err -> r2Status = "Boards save failed: $err" },
+            onCreatedId = { pbId ->
+                val idx = spaces.indexOfFirst { it.id == id }
+                if (idx >= 0) {
+                    spaces[idx] = spaces[idx].copy(id = pbId)
+                    spaceItems.remove(id)?.let { spaceItems[pbId] = it }
+                    spaceConnections.remove(id)?.let { spaceConnections[pbId] = it }
+                    if (activeSpaceId == id) activeSpaceId = pbId
+                }
+            },
+            onComplete = { ok -> if (ok) r2Status = "Room '${room.name}' saved to PocketBase" }
+        )
+        enqueueSync("Created space '${room.name}'")
+        return room
+    }
+
+    fun loadRoomsFromPocketBase() {
+        if (pbAuthToken.isBlank() || userId.isBlank()) return
+        kotlin.concurrent.thread {
+            runCatching {
+                val url = java.net.URL("${MitravaBackend.pocketBaseUrl}/api/collections/users/records/${java.net.URLEncoder.encode(userId, "UTF-8")}")
+                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    if (pbAuthToken != "pb-email-match") {
+                        setRequestProperty("Authorization", "Bearer $pbAuthToken")
+                    }
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                }
+                if (conn.responseCode in 200..299) {
+                    val obj = org.json.JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                    val fetchedName = obj.optString("name").trim()
+                    val blockedArr = obj.optJSONArray("blocked")
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        if (fetchedName.isNotBlank()) {
+                            userName = fetchedName
+                        }
+                        if (blockedArr != null) {
+                            val loaded = (0 until blockedArr.length())
+                                .mapNotNull { blockedArr.optString(it).takeIf { s -> s.isNotBlank() } }
+                            loaded.forEach { if (!blocklist.contains(it)) blocklist.add(it) }
+                        }
+                    }
+                }
+                conn.disconnect()
+            }
+        }
+        val localUserFile = appContext.filesDir
+            .listFiles { _, name -> name.startsWith("user_avatar") && name.endsWith(".jpg") }
+            ?.maxByOrNull { it.lastModified() }
+        if (localUserFile != null && localUserFile.exists()) {
+            val fileUri = Uri.fromFile(localUserFile)
+            if (userPhotoUri != fileUri) {
+                userPhotoUri = fileUri
+                prefs.edit().putString("user_photo_uri", fileUri.toString()).apply()
+            }
+        } else if (userPhotoUri == null || userPhotoUri?.scheme == "content") {
+            MitravaBackend.fetchUserPhotoKey(pbAuthToken, userId) { fileName ->
+                if (!fileName.isNullOrBlank()) {
+                    MitravaBackend.downloadPocketBaseFile("users", userId, fileName, pbAuthToken) { bytes ->
+                        if (bytes != null) {
+                            val newFile = java.io.File(appContext.filesDir, "user_avatar_${System.currentTimeMillis()}.jpg")
+                            runCatching { newFile.writeBytes(bytes) }.onSuccess {
+                                val uri = Uri.fromFile(newFile)
+                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    userPhotoUri = uri
+                                    prefs.edit().putString("user_photo_uri", uri.toString()).apply()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        MitravaBackend.fetchRoomsWithPhotos(pbAuthToken, userId) { remoteRooms ->
+            android.util.Log.d("MitravaBlock", "loadRoomsFromPocketBase: userId=$userId userName=$userName rooms=${remoteRooms.size}")
+            remoteRooms.forEach { (id, name, avatarName) ->
+                val localFile = appContext.filesDir
+                    .listFiles { _, fName -> fName.startsWith("room_${id}_avatar") && fName.endsWith(".jpg") }
+                    ?.maxByOrNull { it.lastModified() }
+                val initialPhotoUri = if (localFile != null && localFile.exists()) Uri.fromFile(localFile) else null
+                if (spaces.none { it.id == id || it.name == name }) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        if (spaces.none { it.id == id || it.name == name }) {
+                            spaces.add(
+                                SpaceRoom(
+                                    id = id,
+                                    name = name,
+                                    inviteCode = "MITRA-${id.take(4).uppercase()}",
+                                    photoUri = initialPhotoUri,
+                                    members = listOf(SpaceMember(userName.ifBlank { "You" }, "✨ Ready", true))
+                                )
+                            )
+                        }
+                    }
+                }
+                if (initialPhotoUri == null && !avatarName.isNullOrBlank()) {
+                    MitravaBackend.downloadPocketBaseFile("boards", id, avatarName, pbAuthToken) { bytes ->
+                        if (bytes != null) {
+                            val newFile = java.io.File(appContext.filesDir, "room_${id}_avatar_${System.currentTimeMillis()}.jpg")
+                            runCatching { newFile.writeBytes(bytes) }.onSuccess {
+                                val uri = Uri.fromFile(newFile)
+                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    val currentIdx = spaces.indexOfFirst { it.id == id }
+                                    if (currentIdx >= 0) {
+                                        spaces[currentIdx] = spaces[currentIdx].copy(photoUri = uri)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                loadBoardStateFromPocketBase(id)
+                refreshSpaceMeta(id)
+            }
+        }
+    }
+
+    val memberNames = mutableStateMapOf<String, String>()
+    val memberAvatars = mutableStateMapOf<String, Uri>()
+    val liveCanvasMembers = mutableStateMapOf<String, List<String>>()
+
+    fun displayNameForMember(memberId: String): String {
+        val resolved = memberNames[memberId]?.takeIf { it.isNotBlank() }
+        if (resolved != null) return resolved
+        if (memberId == userId && userName.isNotBlank()) return userName
+        return memberId
+    }
+
+    fun setCanvasPresence(spaceId: String, active: Boolean) {
+        if (spaceId.isBlank() || userId.isBlank()) return
+        val current = liveCanvasMembers[spaceId].orEmpty().toMutableList()
+        if (active) {
+            if (!current.contains(userId)) current.add(userId)
+        } else {
+            current.remove(userId)
+        }
+        liveCanvasMembers[spaceId] = current
+        if (pbAuthToken.isBlank()) return
+        MitravaBackend.fetchBoardState(pbAuthToken, spaceId) { stateJson ->
+            val rootObj = runCatching {
+                if (stateJson.isNullOrBlank()) org.json.JSONObject() else org.json.JSONObject(stateJson)
+            }.getOrDefault(org.json.JSONObject())
+            val presenceObj = rootObj.optJSONObject("presence") ?: org.json.JSONObject()
+            if (active) {
+                presenceObj.put(userId, System.currentTimeMillis())
+            } else {
+                presenceObj.remove(userId)
+            }
+            rootObj.put("presence", presenceObj)
+            val payload = org.json.JSONObject().apply {
+                put("board_state", rootObj)
+            }.toString()
+            MitravaBackend.patchPocketBaseRecord("boards", spaceId, payload, pbAuthToken)
+        }
+    }
+
+    fun avatarUriForMember(memberId: String): Uri? {
+        if (memberId == userId) return userPhotoUri
+        return memberAvatars[memberId]
+    }
+
+    private fun resolveMemberNames(ids: List<String>) {
+        if (pbAuthToken.isBlank()) return
+        val toFetch = ids.distinct().filter { it.isNotBlank() && !memberNames.containsKey(it) }
+        if (toFetch.isEmpty()) return
+        kotlin.concurrent.thread {
+            val resolved = mutableMapOf<String, String>()
+            toFetch.forEach { id ->
+                runCatching {
+                    val url = java.net.URL("${MitravaBackend.pocketBaseUrl}/api/collections/users/records/${java.net.URLEncoder.encode(id, "UTF-8")}")
+                    val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        if (pbAuthToken != "pb-email-match") {
+                            setRequestProperty("Authorization", "Bearer $pbAuthToken")
+                        }
+                        connectTimeout = 5000
+                        readTimeout = 5000
+                    }
+                    if (conn.responseCode in 200..299) {
+                        val obj = org.json.JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                        val name = obj.optString("name")
+                        if (name.isNotBlank()) resolved[id] = name
+                        val avatarFile = obj.optString("avatar")
+                        if (avatarFile.isNotBlank() && !memberAvatars.containsKey(id)) {
+                            MitravaBackend.downloadPocketBaseFile("users", id, avatarFile, pbAuthToken) { bytes ->
+                                if (bytes != null) {
+                                    val file = java.io.File(appContext.filesDir, "member_avatar_${id}.jpg")
+                                    runCatching { file.writeBytes(bytes) }.onSuccess {
+                                        val uri = Uri.fromFile(file)
+                                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                            memberAvatars[id] = uri
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    conn.disconnect()
+                }
+            }
+            if (resolved.isNotEmpty()) {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    memberNames.putAll(resolved)
+                }
+            }
+        }
+    }
+
+    fun refreshSpaceMeta(spaceId: String) {
+        if (pbAuthToken.isBlank() || spaceId.isBlank()) return
+        kotlin.concurrent.thread {
+            val rec = runCatching {
+                val url = java.net.URL("${MitravaBackend.pocketBaseUrl}/api/collections/boards/records/$spaceId")
+                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    if (pbAuthToken != "pb-email-match") {
+                        setRequestProperty("Authorization", "Bearer $pbAuthToken")
+                    }
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                }
+                if (conn.responseCode in 200..299) {
+                    org.json.JSONObject(conn.inputStream.bufferedReader().readText())
+                } else {
+                    android.util.Log.d("MitravaBlock", "refreshSpaceMeta($spaceId) HTTP ${conn.responseCode}")
+                    null
+                }
+            }.getOrNull() ?: return@thread
+
+            val ownerId = rec.optString("owner").ifBlank { rec.optString("user") }
+            val membersArr = rec.optJSONArray("members")
+            val parsedMembers = buildList {
+                if (membersArr != null) {
+                    for (i in 0 until membersArr.length()) {
+                        val m = membersArr.optString(i)
+                        if (m.isNotBlank()) add(SpaceMember(m, "✨ Ready", true))
+                    }
+                }
+            }
+            val blockedArr = rec.optJSONArray("blocked")
+            val parsedBlocked = buildList {
+                if (blockedArr != null) {
+                    for (i in 0 until blockedArr.length()) {
+                        val b = blockedArr.optString(i)
+                        if (b.isNotBlank()) add(b)
+                    }
+                }
+                if (ownerId.isNotBlank()) {
+                    val ownerRec = runCatching {
+                        val url = java.net.URL("${MitravaBackend.pocketBaseUrl}/api/collections/users/records/$ownerId")
+                        val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            if (pbAuthToken != "pb-email-match") {
+                                setRequestProperty("Authorization", "Bearer $pbAuthToken")
+                            }
+                            connectTimeout = 8000
+                            readTimeout = 8000
+                        }
+                        if (conn.responseCode in 200..299) {
+                            org.json.JSONObject(conn.inputStream.bufferedReader().readText())
+                        } else null
+                    }.getOrNull()
+                    val ownerBlocked = ownerRec?.optJSONArray("blocked")
+                    if (ownerBlocked != null) {
+                        for (i in 0 until ownerBlocked.length()) {
+                            val b = ownerBlocked.optString(i)
+                            if (b.isNotBlank() && !contains(b)) add(b)
+                        }
+                    }
+                }
+            }
+            android.util.Log.d("MitravaBlock", "refreshSpaceMeta($spaceId) owner=$ownerId members=${parsedMembers.map { it.name }} blocked=$parsedBlocked")
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                val idx = spaces.indexOfFirst { it.id == spaceId }
+                if (idx >= 0) {
+                    val cur = spaces[idx]
+                    spaces[idx] = cur.copy(
+                        ownerId = ownerId.ifBlank { cur.ownerId },
+                        members = if (parsedMembers.isNotEmpty()) parsedMembers else cur.members,
+                        blockedMembers = parsedBlocked
+                    )
+                }
+            }
+            resolveMemberNames(parsedMembers.map { it.name })
+        }
+    }
+
+    fun loadBoardStateFromPocketBase(spaceId: String) {
+        if (pbAuthToken.isBlank() || spaceId.isBlank()) return
+        MitravaBackend.fetchBoardState(pbAuthToken, spaceId) { stateJson ->
+            if (stateJson.isNullOrBlank()) return@fetchBoardState
+            val rootObj = runCatching { org.json.JSONObject(stateJson) }.getOrNull() ?: return@fetchBoardState
+            val presenceObj = rootObj.optJSONObject("presence")
+            if (presenceObj != null) {
+                val now = System.currentTimeMillis()
+                val liveIds = buildList {
+                    val pKeys = presenceObj.keys()
+                    while (pKeys.hasNext()) {
+                        val uid = pKeys.next()
+                        val ts = presenceObj.optLong(uid, 0L)
+                        if (ts > 0L && (now - ts) <= 90_000L) {
+                            add(uid)
+                        }
+                    }
+                }
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    liveCanvasMembers[spaceId] = liveIds
+                }
+                resolveMemberNames(liveIds)
+            }
+            val elements = rootObj.optJSONObject("elements") ?: return@fetchBoardState
+            val keys = elements.keys()
+            val remoteIds = mutableSetOf<Int>()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val obj = elements.optJSONObject(key) ?: continue
+                val itemId = obj.optInt("id", key.toIntOrNull() ?: continue)
+                remoteIds.add(itemId)
+                val type = runCatching { CanvasItemType.valueOf(obj.optString("type")) }.getOrNull() ?: continue
+                val border = runCatching { PolaroidBorder.valueOf(obj.optString("border")) }.getOrDefault(PolaroidBorder.CLASSIC)
+                val filter = runCatching { PhotoFilter.valueOf(obj.optString("filter")) }.getOrDefault(PhotoFilter.NORMAL)
+                val r2Key = obj.optString("r2Key").takeIf { it.isNotBlank() }
+                val localItemFile = java.io.File(appContext.cacheDir, "item_${spaceId}_${itemId}.jpg")
+                val initialUri = if (localItemFile.exists()) Uri.fromFile(localItemFile) else null
+                val attachedArr = obj.optJSONArray("attachedStickers")
+                val attachedList = buildList {
+                    if (attachedArr != null) {
+                        for (sIdx in 0 until attachedArr.length()) {
+                            val sObj = attachedArr.optJSONObject(sIdx) ?: continue
+                            val sType = runCatching { CanvasItemType.valueOf(sObj.optString("type")) }.getOrNull() ?: continue
+                            add(
+                                CanvasItem(
+                                    id = sObj.optInt("id"),
+                                    type = sType,
+                                    title = sObj.optString("title"),
+                                    body = sObj.optString("body"),
+                                    author = sObj.optString("author", "You"),
+                                    x = sObj.optDouble("x", 0.0).toFloat(),
+                                    y = sObj.optDouble("y", 0.0).toFloat(),
+                                    scale = sObj.optDouble("scale", 1.0).toFloat(),
+                                    rotation = sObj.optDouble("rotation", 0.0).toFloat()
+                                )
+                            )
+                        }
+                    }
+                }
+                val item = CanvasItem(
+                    id = itemId,
+                    type = type,
+                    title = obj.optString("title"),
+                    body = obj.optString("body"),
+                    author = obj.optString("author", "You"),
+                    x = obj.optDouble("x", 80.0).toFloat(),
+                    y = obj.optDouble("y", 80.0).toFloat(),
+                    scale = obj.optDouble("scale", 1.0).toFloat(),
+                    rotation = obj.optDouble("rotation", 0.0).toFloat(),
+                    imageUri = initialUri,
+                    border = border,
+                    filter = filter,
+                    attachedStickers = attachedList,
+                    dateKey = obj.optString("dateKey").ifBlank { todayDateKey() }
+                )
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    val list = spaceItems.getOrPut(spaceId) { mutableStateListOf() }
+                    val existingIdx = list.indexOfFirst { it.id == itemId }
+                    if (existingIdx < 0) {
+                        list.add(item)
+                    } else {
+                        val existing = list[existingIdx]
+                        list[existingIdx] = item.copy(imageUri = existing.imageUri ?: item.imageUri)
+                    }
+                    if (itemId >= nextId) nextId = itemId + 1
+                }
+                if (initialUri == null && r2Key != null) {
+                    fetchAndDecryptToCache(r2Key, "item_${spaceId}_${itemId}.jpg") { uri ->
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            val list = spaceItems[spaceId] ?: return@post
+                            val idx = list.indexOfFirst { it.id == itemId }
+                            if (idx >= 0) {
+                                list[idx] = list[idx].copy(imageUri = uri)
+                            }
+                        }
+                    }
+                }
+            }
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                val list = spaceItems.getOrPut(spaceId) { mutableStateListOf() }
+                list.removeAll { it.id !in remoteIds }
+            }
+        }
+    }
+
+    fun joinSpaceByCode(code: String, onResult: (SpaceRoom?, String?) -> Unit = { _, _ -> }) {
+        val cleanCode = code.trim()
+        val idPrefix = cleanCode.removePrefix("MITRA-").removePrefix("mitra-").lowercase()
+        val memberKey = userId.ifBlank { userName.ifBlank { "You" } }
+        val existingIdx = spaces.indexOfFirst {
+            it.inviteCode.equals(cleanCode, ignoreCase = true) ||
+                it.id.equals(cleanCode, ignoreCase = true) ||
+                it.id.startsWith(idPrefix, ignoreCase = true)
+        }
+        if (existingIdx >= 0) {
+            val existing = spaces[existingIdx]
+            val updatedMembers = if (existing.members.any { it.name.equals(memberKey, ignoreCase = true) }) {
+                existing.members
+            } else {
+                existing.members + SpaceMember(memberKey, "✨ Ready", true)
+            }
+            val updated = existing.copy(members = updatedMembers)
+            spaces[existingIdx] = updated
+            activeSpaceId = updated.id
+            syncSpaceMembersToPocketBase(updated)
+            onResult(updated, null)
+            return
+        }
+        if (pbAuthToken.isBlank()) {
+            onResult(null, "Please sign in to join a room.")
+            return
+        }
+        kotlin.concurrent.thread {
+            var errorMsg: String? = null
+            val found = runCatching {
+                val isShortCode = cleanCode.startsWith("MITRA-", ignoreCase = true) || cleanCode.length <= 6
+                val urlStr = if (!isShortCode) {
+                    "${MitravaBackend.pocketBaseUrl}/api/collections/boards/records/${java.net.URLEncoder.encode(cleanCode, "UTF-8")}"
+                } else {
+                    val filter = java.net.URLEncoder.encode("id ~ '$idPrefix'", "UTF-8")
+                    "${MitravaBackend.pocketBaseUrl}/api/collections/boards/records?filter=$filter&perPage=1"
+                }
+                val url = java.net.URL(urlStr)
+                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    if (pbAuthToken != "pb-email-match") {
+                        setRequestProperty("Authorization", "Bearer $pbAuthToken")
+                    }
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                }
+                if (conn.responseCode in 200..299) {
+                    val body = conn.inputStream.bufferedReader().readText()
+                    if (!isShortCode) {
+                        org.json.JSONObject(body)
+                    } else {
+                        val items = org.json.JSONObject(body).optJSONArray("items")
+                        if (items != null && items.length() > 0) items.getJSONObject(0) else null
+                    }
+                } else {
+                    errorMsg = "Server error (${conn.responseCode})"
+                    null
+                }
+            }.getOrElse {
+                errorMsg = it.message ?: "Network error"
+                null
+            }
+
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                if (found != null) {
+                    val roomId = found.optString("id")
+                    val title = found.optString("title").ifBlank { "Shared Room" }
+                    val ownerId = found.optString("owner").ifBlank { found.optString("user") }
+                    val blockedArr = found.optJSONArray("blocked")
+                    val blockedList = buildList {
+                        if (blockedArr != null) {
+                            for (i in 0 until blockedArr.length()) {
+                                val b = blockedArr.optString(i)
+                                if (b.isNotBlank()) add(b)
+                            }
+                        }
+                    }
+                    val meName = userName.ifBlank { "You" }
+                    val isBlocked = blockedList.any {
+                        (userId.isNotBlank() && it.equals(userId, ignoreCase = true)) ||
+                            it.equals(meName, ignoreCase = true)
+                    }
+                    if (isBlocked) {
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            onResult(null, "You are blocked from '$title' and cannot join or open this room.")
+                        }
+                    } else {
+                    val invite = "MITRA-${roomId.take(4).uppercase()}"
+                    val membersArr = found.optJSONArray("members")
+                    val members = mutableListOf<SpaceMember>()
+                    if (membersArr != null) {
+                        for (i in 0 until membersArr.length()) {
+                            val m = membersArr.optString(i)
+                            if (m.isNotBlank()) members.add(SpaceMember(m, "✨ Ready", true))
+                        }
+                    }
+                    if (ownerId.isNotBlank() && members.none { it.name.equals(ownerId, ignoreCase = true) }) {
+                        members.add(0, SpaceMember(ownerId, "✨ Ready", true))
+                    }
+                    if (members.none { it.name.equals(memberKey, ignoreCase = true) }) {
+                        members.add(SpaceMember(memberKey, "✨ Ready", true))
+                    }
+                    val room = SpaceRoom(
+                        id = roomId,
+                        name = title,
+                        inviteCode = invite,
+                        ownerId = ownerId,
+                        members = members
+                    )
+                    spaces.add(room)
+                    spaceItems.putIfAbsent(room.id, mutableStateListOf())
+                    spaceConnections.putIfAbsent(room.id, mutableStateListOf())
+                    activeSpaceId = room.id
+                    syncSpaceMembersToPocketBase(room)
+                    resolveMemberNames(members.map { it.name })
+                    onResult(room, null)
+                    }
+                } else {
+                    onResult(null, errorMsg ?: "Room not found for code '$cleanCode'")
+                }
+            }
+        }
+    }
+
+    private fun syncSpaceMembersToPocketBase(room: SpaceRoom) {
+        if (pbAuthToken.isBlank()) return
+        val membersArr = org.json.JSONArray().apply {
+            room.members.forEach { put(it.name) }
+        }
+        val blockedArr = org.json.JSONArray().apply {
+            blocklist.forEach { put(it) }
+        }
+        val payload = org.json.JSONObject().apply {
+            put("members", membersArr)
+            put("blocked", blockedArr)
+        }.toString()
+        MitravaBackend.patchPocketBaseRecord("boards", room.id, payload, pbAuthToken)
+    }
+
+    fun leaveOrDeleteSpace(spaceId: String) {
+        val space = spaces.firstOrNull { it.id == spaceId }
+        val meKey = userId.ifBlank { userName.ifBlank { "You" } }
+        val isOwner = space == null || space.ownerId.isBlank() || space.ownerId == userId
+        spaces.removeAll { it.id == spaceId }
+        spaceItems.remove(spaceId)
+        spaceConnections.remove(spaceId)
+        if (activeSpaceId == spaceId) {
+            activeSpaceId = spaces.firstOrNull()?.id ?: ""
+        }
+        if (isOwner) {
+            MitravaBackend.deletePocketBaseRecord("boards", spaceId, pbAuthToken)
+            MitravaBackend.deleteR2Object("rooms/$spaceId/")
+            enqueueSync("Deleted space $spaceId from PocketBase & R2")
+        } else {
+            val updated = space.copy(members = space.members.filterNot { it.name.equals(meKey, ignoreCase = true) })
+            syncSpaceMembersToPocketBase(updated)
+            enqueueSync("Left group space $spaceId")
+        }
+    }
+
+    fun renameSpace(spaceId: String, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return
+        val idx = spaces.indexOfFirst { it.id == spaceId }
+        if (idx >= 0) {
+            spaces[idx] = spaces[idx].copy(name = trimmed)
+            if (pbAuthToken.isNotBlank()) {
+                val escaped = trimmed.replace("\\", "\\\\").replace("\"", "\\\"")
+                MitravaBackend.patchPocketBaseRecord(
+                    collection = "boards",
+                    recordId = spaceId,
+                    jsonPayload = """{"title":"$escaped"}""",
+                    authToken = pbAuthToken
+                )
+            }
+            enqueueSync("Renamed space to '$trimmed'")
+        }
+    }
+
+    fun updateSpacePhoto(spaceId: String, uri: Uri) {
+        val idx = spaces.indexOfFirst { it.id == spaceId }
+        if (idx >= 0) {
+            appContext.filesDir.listFiles { _, name -> name.startsWith("room_${spaceId}_avatar") && name.endsWith(".jpg") }
+                ?.forEach { it.delete() }
+            val localFile = java.io.File(appContext.filesDir, "room_${spaceId}_avatar_${System.currentTimeMillis()}.jpg")
+            val savedUri = runCatching {
+                appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    localFile.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                Uri.fromFile(localFile)
+            }.getOrElse { uri }
+            spaces[idx] = spaces[idx].copy(photoUri = savedUri)
+            if (pbAuthToken.isNotBlank()) {
+                compressAvatarUnderLimit(localFile)?.let { bytes ->
+                    MitravaBackend.uploadPocketBaseFile("boards", spaceId, "avatar", "avatar.jpg", bytes, pbAuthToken)
+                }
+            }
+        }
+    }
+
+    private fun compressAvatarUnderLimit(file: java.io.File, maxBytes: Int = 50_000): ByteArray? {
+        val raw = runCatching { file.readBytes() }.getOrNull() ?: return null
+        return compressBytesUnderLimit(raw, maxBytes = maxBytes, maxDim = 512)
+    }
+
+    private fun compressBytesUnderLimit(raw: ByteArray, maxBytes: Int = 50_000, maxDim: Int = 1024): ByteArray {
+        val orientation = runCatching {
+            android.media.ExifInterface(java.io.ByteArrayInputStream(raw)).getAttributeInt(
+                android.media.ExifInterface.TAG_ORIENTATION,
+                android.media.ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+        if (raw.size <= maxBytes && orientation == android.media.ExifInterface.ORIENTATION_NORMAL) return raw
+        val decoded = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return raw
+        val matrix = android.graphics.Matrix()
+        when (orientation) {
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+        }
+        val bmp = if (!matrix.isIdentity) {
+            android.graphics.Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+        } else decoded
+        val scaled = if (bmp.width > maxDim || bmp.height > maxDim) {
+            val ratio = minOf(maxDim.toFloat() / bmp.width, maxDim.toFloat() / bmp.height)
+            android.graphics.Bitmap.createScaledBitmap(bmp, (bmp.width * ratio).toInt(), (bmp.height * ratio).toInt(), true)
+        } else bmp
+        var quality = 85
+        val out = java.io.ByteArrayOutputStream()
+        do {
+            out.reset()
+            scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, quality, out)
+            quality -= 10
+        } while (out.size() > maxBytes && quality >= 20)
+        return out.toByteArray()
+    }
+
+    private fun fetchAndDecryptAvatar(objectKey: String, targetFileName: String, onUriReady: (Uri) -> Unit) {
+        MitravaBackend.downloadFromR2(objectKey) { encrypted ->
+            if (encrypted == null) return@downloadFromR2
+            val key = MitravaCrypto.deriveKey(userName.ifBlank { "guest" }, "mitrava-salt-v1".toByteArray())
+            val decrypted = runCatching { MitravaCrypto.decryptBytes(encrypted, key) }.getOrNull() ?: return@downloadFromR2
+            val file = java.io.File(appContext.filesDir, targetFileName)
+            runCatching { file.writeBytes(decrypted) }.onSuccess {
+                onUriReady(Uri.fromFile(file))
+            }
+        }
+    }
+
+    private var cachedKeyPassphrase: String? = null
+    private var cachedSecretKey: javax.crypto.spec.SecretKeySpec? = null
+
+    private fun getEncryptionKey(): javax.crypto.spec.SecretKeySpec {
+        val pass = activeSpaceId.ifBlank { userName.ifBlank { "guest" } }
+        val existing = cachedSecretKey
+        if (existing != null && cachedKeyPassphrase == pass) return existing
+        return MitravaCrypto.deriveKey(pass, "mitrava-salt-v1".toByteArray()).also {
+            cachedKeyPassphrase = pass
+            cachedSecretKey = it
+        }
+    }
+
+    private fun fetchAndDecryptToCache(objectKey: String, targetFileName: String, onUriReady: (Uri) -> Unit) {
+        MitravaBackend.downloadFromR2(objectKey) { encrypted ->
+            if (encrypted == null) return@downloadFromR2
+            val key = getEncryptionKey()
+            val decrypted = runCatching { MitravaCrypto.decryptBytes(encrypted, key) }.getOrNull() ?: return@downloadFromR2
+            val file = java.io.File(appContext.cacheDir, targetFileName)
+            runCatching { file.writeBytes(decrypted) }.onSuccess {
+                onUriReady(Uri.fromFile(file))
+            }
+        }
+    }
+
+    private fun uploadEncryptedMediaToR2(uri: Uri, objectKey: String, onDone: (Boolean) -> Unit = {}) {
+        r2Status = "Encrypting & uploading to R2..."
+        kotlin.concurrent.thread {
+            val raw = runCatching {
+                appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }.getOrNull() ?: run {
+                onDone(false)
+                return@thread
+            }
+            val bytes = if (uri.toString().endsWith(".png", ignoreCase = true)) {
+                raw
+            } else {
+                compressBytesUnderLimit(raw, maxBytes = 50_000, maxDim = 1024)
+            }
+            val key = getEncryptionKey()
+            val encrypted = MitravaCrypto.encryptBytes(bytes, key)
+            fun attemptUpload(attempt: Int) {
+                MitravaBackend.uploadToR2(objectKey, encrypted) { ok ->
+                    if (ok) {
+                        r2Status = "Encrypted media uploaded to R2"
+                        onDone(true)
+                    } else if (attempt < 3) {
+                        r2Status = "Retrying R2 upload (${attempt + 1}/3)..."
+                        syncHandler.postDelayed({ attemptUpload(attempt + 1) }, attempt * 1500L)
+                    } else {
+                        r2Status = "R2 upload failed after 3 attempts"
+                        onDone(false)
+                    }
+                }
+            }
+            attemptUpload(1)
+        }
+    }
+
+    fun todayDateKey(): String =
+        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+
+    var selectedDateKey by mutableStateOf(todayDateKey())
+
+    fun shiftSelectedDate(days: Int) {
+        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+        val cal = java.util.Calendar.getInstance()
+        cal.time = runCatching { sdf.parse(selectedDateKey) }.getOrNull() ?: java.util.Date()
+        cal.add(java.util.Calendar.DAY_OF_YEAR, days)
+        selectedDateKey = sdf.format(cal.time)
+    }
+
+    fun addCanvasItem(item: CanvasItem): CanvasItem {
+        if (isCurrentUserBlockedInSpace(activeSpace())) return item
+        val list = itemsForActiveSpace()
+        val targetDate = item.dateKey.ifBlank { selectedDateKey }
+        val lastItem = list.lastOrNull { it.dateKey == targetDate }
+        val placedX = lastItem?.x ?: item.x
+        val placedY = if (lastItem != null) {
+            lastItem.y + (lastItem.scale * 320f).coerceAtLeast(160f)
+        } else {
+            item.y
+        }
+        val withId = item.copy(
+            id = nextId++,
+            author = userName.ifBlank { "You" },
+            x = placedX,
+            y = placedY,
+            dateKey = targetDate
+        )
+        list.add(withId)
+        if (withId.imageUri != null) {
+            uploadEncryptedMediaToR2(withId.imageUri, "rooms/$activeSpaceId/item_${withId.id}.enc") { ok ->
+                if (ok) {
+                    syncBoardStateToPocketBase()
+                    enqueueSync("Uploaded ${withId.type.name} to R2 & PocketBase")
+                } else {
+                    enqueueSync("Queued ${withId.type.name} (R2 background retry)")
+                    R2UploadWorker.enqueue(
+                        context = appContext,
+                        uri = withId.imageUri,
+                        objectKey = "rooms/$activeSpaceId/item_${withId.id}.enc",
+                        spaceId = activeSpaceId,
+                        authToken = pbAuthToken
+                    )
+                }
+            }
+        } else {
+            syncBoardStateToPocketBase()
+            enqueueSync("Synced ${withId.type.name} to PocketBase")
+        }
+        return withId
+    }
+
+    fun removeCanvasItem(itemId: Int) {
+        itemsForActiveSpace().removeAll { it.id == itemId }
+        connectionsForActiveSpace().removeAll { it.fromItemId == itemId || it.toItemId == itemId }
+        syncBoardStateToPocketBase()
+        enqueueSync("Removed item #$itemId")
+    }
+
+    private fun syncBoardStateToPocketBase() {
+        if (pbAuthToken.isBlank() || activeSpaceId.isBlank()) return
+        val elements = org.json.JSONObject()
+        itemsForActiveSpace().forEach { item ->
+            val obj = org.json.JSONObject().apply {
+                put("id", item.id)
+                put("type", item.type.name)
+                put("title", item.title)
+                put("body", item.body)
+                put("author", item.author)
+                put("x", item.x.toDouble())
+                put("y", item.y.toDouble())
+                put("scale", item.scale.toDouble())
+                put("rotation", item.rotation.toDouble())
+                put("border", item.border.name)
+                put("filter", item.filter.name)
+                put("dateKey", item.dateKey.ifBlank { todayDateKey() })
+                if (item.imageUri != null) {
+                    put("r2Key", "rooms/$activeSpaceId/item_${item.id}.enc")
+                }
+                if (item.attachedStickers.isNotEmpty()) {
+                    val stickersArr = org.json.JSONArray()
+                    item.attachedStickers.forEach { s ->
+                        stickersArr.put(org.json.JSONObject().apply {
+                            put("id", s.id)
+                            put("type", s.type.name)
+                            put("title", s.title)
+                            put("body", s.body)
+                            put("author", s.author)
+                            put("x", s.x.toDouble())
+                            put("y", s.y.toDouble())
+                            put("scale", s.scale.toDouble())
+                            put("rotation", s.rotation.toDouble())
+                        })
+                    }
+                    put("attachedStickers", stickersArr)
+                }
+            }
+            elements.put(item.id.toString(), obj)
+        }
+        val payload = org.json.JSONObject().apply {
+            put("board_state", org.json.JSONObject().apply {
+                put("elements", elements)
+                put("connections", org.json.JSONObject())
+            })
+        }.toString()
+        MitravaBackend.patchPocketBaseRecord("boards", activeSpaceId, payload, pbAuthToken)
+    }
+
+    fun addReaction(itemId: Int, emoji: String) {
+        val list = itemsForActiveSpace()
+        val idx = list.indexOfFirst { it.id == itemId }
+        if (idx >= 0) {
+            val item = list[idx]
+            val updated = item.reactions.toMutableMap()
+            updated[emoji] = (updated[emoji] ?: 0) + 1
+            list[idx] = item.copy(reactions = updated)
+        }
+    }
+
+    private val syncHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val syncRunnable = Runnable { syncBoardStateToPocketBase() }
+
+    fun recenterCanvasItems() {
+        val list = itemsForActiveSpace()
+        if (list.isEmpty()) return
+        val avgX = list.map { it.x }.average().toFloat()
+        val avgY = list.map { it.y }.average().toFloat()
+        val dx = 120f - avgX
+        val dy = 160f - avgY
+        for (i in list.indices) {
+            list[i] = list[i].copy(x = list[i].x + dx, y = list[i].y + dy)
+        }
+        syncBoardStateToPocketBase()
+    }
+
+    fun updateItemCaption(itemId: Int, caption: String) {
+        val list = itemsForActiveSpace()
+        val idx = list.indexOfFirst { it.id == itemId }
+        if (idx >= 0) {
+            list[idx] = list[idx].copy(title = caption.trim())
+            syncBoardStateToPocketBase()
+        }
+    }
+
+    fun updateItemBorder(itemId: Int, border: PolaroidBorder) {
+        val list = itemsForActiveSpace()
+        val idx = list.indexOfFirst { it.id == itemId }
+        if (idx >= 0) {
+            list[idx] = list[idx].copy(border = border)
+            syncBoardStateToPocketBase()
+        }
+    }
+
+    fun updateItemFilter(itemId: Int, filter: PhotoFilter) {
+        val list = itemsForActiveSpace()
+        val idx = list.indexOfFirst { it.id == itemId }
+        if (idx >= 0) {
+            list[idx] = list[idx].copy(filter = filter)
+            syncBoardStateToPocketBase()
+        }
+    }
+
+    fun updateItemTransform(itemId: Int, dx: Float, dy: Float, scaleDelta: Float, rotationDelta: Float) {
+        val list = itemsForActiveSpace()
+        val idx = list.indexOfFirst { it.id == itemId }
+        if (idx >= 0) {
+            val item = list[idx]
+            list[idx] = item.copy(
+                x = item.x + dx,
+                y = item.y + dy,
+                scale = (item.scale * scaleDelta).coerceIn(0.4f, 4.0f),
+                rotation = item.rotation + rotationDelta
+            )
+            syncHandler.removeCallbacks(syncRunnable)
+            syncHandler.postDelayed(syncRunnable, 500L)
+        }
+    }
+
+    fun findOverlappingPhotoId(
+        itemId: Int,
+        photoWidthPx: Float = 600f,
+        photoHeightPx: Float = 750f
+    ): Int? {
+        val list = itemsForActiveSpace()
+        val item = list.firstOrNull { it.id == itemId } ?: return null
+        if (item.type != CanvasItemType.EMOJI_STICKER &&
+            item.type != CanvasItemType.TEXT_STICKER &&
+            item.type != CanvasItemType.DOODLE
+        ) return null
+
+        val cx = item.x + 120f * item.scale
+        val cy = item.y + 80f * item.scale
+        return list.lastOrNull { p ->
+            p.type == CanvasItemType.POLAROID &&
+                cx >= p.x - 40f && cx <= p.x + photoWidthPx * p.scale + 40f &&
+                cy >= p.y - 40f && cy <= p.y + photoHeightPx * p.scale + 40f
+        }?.id
+    }
+
+    fun attachItemToPhoto(itemId: Int, photoId: Int) {
+        val list = itemsForActiveSpace()
+        val itemIdx = list.indexOfFirst { it.id == itemId }
+        val photoIdx = list.indexOfFirst { it.id == photoId }
+        if (itemIdx < 0 || photoIdx < 0 || itemIdx == photoIdx) return
+
+        val item = list[itemIdx]
+        val photo = list[photoIdx]
+        val dx = item.x - photo.x
+        val dy = item.y - photo.y
+        val rad = Math.toRadians((-photo.rotation).toDouble())
+        val cos = kotlin.math.cos(rad).toFloat()
+        val sin = kotlin.math.sin(rad).toFloat()
+        val rx = dx * cos - dy * sin
+        val ry = dx * sin + dy * cos
+        val pScale = photo.scale.coerceAtLeast(0.1f)
+
+        val attached = item.copy(
+            x = rx / pScale,
+            y = ry / pScale,
+            scale = (item.scale / pScale).coerceIn(0.2f, 4.0f),
+            rotation = item.rotation - photo.rotation
+        )
+        list[photoIdx] = photo.copy(attachedStickers = photo.attachedStickers + attached)
+        list.removeAt(itemIdx)
+        syncBoardStateToPocketBase()
+    }
+
+    fun detachStickerFromPhoto(photoId: Int, stickerId: Int) {
+        val list = itemsForActiveSpace()
+        val photoIdx = list.indexOfFirst { it.id == photoId }
+        if (photoIdx < 0) return
+        val photo = list[photoIdx]
+        val sticker = photo.attachedStickers.firstOrNull { it.id == stickerId } ?: return
+
+        val pScale = photo.scale
+        val rad = Math.toRadians(photo.rotation.toDouble())
+        val cos = kotlin.math.cos(rad).toFloat()
+        val sin = kotlin.math.sin(rad).toFloat()
+        val rx = sticker.x * pScale
+        val ry = sticker.y * pScale
+        val absX = photo.x + (rx * cos - ry * sin)
+        val absY = photo.y + (rx * sin + ry * cos)
+
+        val detached = sticker.copy(
+            x = absX,
+            y = absY,
+            scale = (sticker.scale * pScale).coerceIn(0.4f, 4.0f),
+            rotation = sticker.rotation + photo.rotation
+        )
+        list[photoIdx] = photo.copy(
+            attachedStickers = photo.attachedStickers.filterNot { it.id == stickerId }
+        )
+        list.add(detached)
+        syncBoardStateToPocketBase()
+    }
+
+    fun addConnection(fromId: Int, toId: Int, style: ConnectionStyle, curveOffset: Float) {
+        if (fromId == toId) return
+        connectionsForActiveSpace().add(
+            CanvasConnection(nextId++, fromId, toId, style, curveOffset)
+        )
+        enqueueSync("Synced ${style.label} connection")
+    }
+
+    fun enqueueSync(description: String) {
+        pendingSyncQueue.add(SyncQueueEntry(nextId++, description, if (pbConnected) "Synced" else "Queued"))
+        r2Status = if (pbConnected) "Synced (${pendingSyncQueue.size} ops)" else "Offline Queue (${pendingSyncQueue.size})"
+    }
+
+    fun flushSyncQueue() {
+        pbConnected = true
+        for (i in pendingSyncQueue.indices) {
+            pendingSyncQueue[i] = pendingSyncQueue[i].copy(status = "Synced")
+        }
+        r2Status = "All ${pendingSyncQueue.size} ops synced to R2"
+    }
+
+    private fun syncBlockedToUserRecord() {
+        if (pbAuthToken.isBlank() || userId.isBlank()) return
+        kotlin.concurrent.thread {
+            runCatching {
+                val url = java.net.URL("${MitravaBackend.pocketBaseUrl}/api/collections/users/records/${java.net.URLEncoder.encode(userId, "UTF-8")}")
+                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    if (pbAuthToken != "pb-email-match") {
+                        setRequestProperty("Authorization", "Bearer $pbAuthToken")
+                    }
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                }
+                if (conn.responseCode in 200..299) {
+                    val obj = org.json.JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                    val fetchedName = obj.optString("name").trim()
+                    val blockedArr = obj.optJSONArray("blocked")
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        if (fetchedName.isNotBlank()) {
+                            userName = fetchedName
+                        }
+                        if (blockedArr != null) {
+                            val loaded = (0 until blockedArr.length())
+                                .mapNotNull { blockedArr.optString(it).takeIf { s -> s.isNotBlank() } }
+                            loaded.forEach { if (!blocklist.contains(it)) blocklist.add(it) }
+                        }
+                    }
+                }
+                conn.disconnect()
+            }
+        }
+        val blockedArr = org.json.JSONArray().apply {
+            blocklist.forEach { put(it) }
+        }
+        val payload = org.json.JSONObject().apply {
+            put("blocked", blockedArr)
+        }.toString()
+        MitravaBackend.patchPocketBaseRecord("users", userId, payload, pbAuthToken)
+    }
+
+    fun blockUser(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isNotEmpty() && !blocklist.contains(trimmed)) {
+            blocklist.add(trimmed)
+            if (activeSpaceId.isNotBlank()) {
+                syncSpaceMembersToPocketBase(activeSpace())
+            }
+            syncBlockedToUserRecord()
+            enqueueSync("Blocked user $trimmed")
+        }
+    }
+
+    fun reportItem(itemId: Int, author: String) {
+        blockUser(author)
+        enqueueSync("Reported item #$itemId by $author")
+    }
+
+    fun isCurrentUserBlockedInSpace(space: SpaceRoom): Boolean {
+        val me = userName.ifBlank { "You" }
+        val blocked = space.blockedMembers.any {
+            (userId.isNotBlank() && it.equals(userId, ignoreCase = true)) ||
+                it.equals(me, ignoreCase = true)
+        }
+        android.util.Log.d("MitravaBlock", "isBlocked(${space.id}) userId=$userId userName=$me blockedMembers=${space.blockedMembers} -> $blocked")
+        return blocked
+    }
+
+    fun unblockUser(name: String) {
+        val trimmed = name.trim()
+        val removed = blocklist.removeAll { it.equals(trimmed, ignoreCase = true) }
+        if (activeSpaceId.isNotBlank()) {
+            val idx = spaces.indexOfFirst { it.id == activeSpaceId }
+            if (idx >= 0) {
+                val cur = spaces[idx]
+                spaces[idx] = cur.copy(
+                    blockedMembers = cur.blockedMembers.filterNot { it.equals(trimmed, ignoreCase = true) }
+                )
+            }
+            if (removed) {
+                syncSpaceMembersToPocketBase(activeSpace())
+            }
+        }
+        if (removed) {
+            syncBlockedToUserRecord()
+            enqueueSync("Unblocked user $trimmed")
+        }
+    }
+
+    fun refreshRemoteConfig() {
+        MitravaBackend.fetchAdMobFlag { flag ->
+            useAdMob = flag
+        }
+    }
+
+    fun exportEncryptedBackup(): String {
+        val space = activeSpace()
+        val items = itemsForActiveSpace()
+        val raw = buildString {
+            append("{\"space\":\"${space.name}\",\"code\":\"${space.inviteCode}\",\"count\":${items.size}}")
+        }
+        val key = MitravaCrypto.deriveKey(userName.ifBlank { "guest" }, "mitrava-salt-v1".toByteArray())
+        return MitravaCrypto.encrypt(raw, key)
+    }
+}
