@@ -51,8 +51,8 @@ object MitravaBackend {
                         setRequestProperty("Authorization", "Bearer $authToken")
                     }
                     doOutput = true
-                    connectTimeout = 5000
-                    readTimeout = 5000
+                    connectTimeout = 15000
+                    readTimeout = 15000
                 }
                 OutputStreamWriter(conn.outputStream).use { it.write(jsonPayload) }
                 val code = conn.responseCode
@@ -116,8 +116,8 @@ object MitravaBackend {
                         setRequestProperty("Authorization", "Bearer $authToken")
                     }
                     doOutput = true
-                    connectTimeout = 5000
-                    readTimeout = 5000
+                    connectTimeout = 15000
+                    readTimeout = 15000
                 }
                 OutputStreamWriter(conn.outputStream).use { it.write(jsonPayload) }
                 val code = conn.responseCode
@@ -195,8 +195,8 @@ object MitravaBackend {
                     if (authToken.isNotBlank() && authToken != "pb-email-match") {
                         setRequestProperty("Authorization", "Bearer $authToken")
                     }
-                    connectTimeout = 5000
-                    readTimeout = 10000
+                    connectTimeout = 15000
+                    readTimeout = 60000
                 }
                 val code = conn.responseCode
                 val data = if (code in 200..299) conn.inputStream.use { it.readBytes() } else {
@@ -227,8 +227,8 @@ object MitravaBackend {
                     if (authToken.isNotBlank() && authToken != "pb-email-match") {
                         setRequestProperty("Authorization", "Bearer $authToken")
                     }
-                    connectTimeout = 5000
-                    readTimeout = 5000
+                    connectTimeout = 15000
+                    readTimeout = 15000
                 }
                 val code = conn.responseCode
                 conn.disconnect()
@@ -244,8 +244,8 @@ object MitravaBackend {
                 val conn = (URL("$r2EndpointUrl/$objectKey")
                     .openConnection() as HttpURLConnection).apply {
                     requestMethod = "DELETE"
-                    connectTimeout = 5000
-                    readTimeout = 5000
+                    connectTimeout = 15000
+                    readTimeout = 15000
                 }
                 val code = conn.responseCode
                 conn.disconnect()
@@ -269,8 +269,8 @@ object MitravaBackend {
                     if (authToken.isNotBlank() && authToken != "pb-email-match") {
                         setRequestProperty("Authorization", "Bearer $authToken")
                     }
-                    connectTimeout = 5000
-                    readTimeout = 5000
+                    connectTimeout = 15000
+                    readTimeout = 15000
                 }
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 conn.disconnect()
@@ -362,8 +362,8 @@ object MitravaBackend {
                     if (authToken.isNotBlank() && authToken != "pb-email-match") {
                         setRequestProperty("Authorization", "Bearer $authToken")
                     }
-                    connectTimeout = 5000
-                    readTimeout = 5000
+                    connectTimeout = 15000
+                    readTimeout = 15000
                 }
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 conn.disconnect()
@@ -387,8 +387,8 @@ object MitravaBackend {
                     if (authToken.isNotBlank() && authToken != "pb-email-match") {
                         setRequestProperty("Authorization", "Bearer $authToken")
                     }
-                    connectTimeout = 5000
-                    readTimeout = 5000
+                    connectTimeout = 15000
+                    readTimeout = 15000
                 }
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 conn.disconnect()
@@ -418,8 +418,8 @@ object MitravaBackend {
                     if (authToken.isNotBlank() && authToken != "pb-email-match") {
                         setRequestProperty("Authorization", "Bearer $authToken")
                     }
-                    connectTimeout = 5000
-                    readTimeout = 5000
+                    connectTimeout = 15000
+                    readTimeout = 15000
                 }
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 conn.disconnect()
@@ -462,8 +462,8 @@ object MitravaBackend {
             val conn = (URL("$pocketBaseUrl/api/r2-presign?filename=$encFile&method=$method&mimeType=$encMime")
                 .openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 5000
-                readTimeout = 5000
+                connectTimeout = 15000
+                readTimeout = 15000
             }
             val code = conn.responseCode
             val body = if (code in 200..299) conn.inputStream.bufferedReader().use { it.readText() } else ""
@@ -480,6 +480,35 @@ object MitravaBackend {
         }
     }
 
+    fun uploadEncryptedFileToR2(
+        objectKey: String,
+        file: java.io.File,
+        key: javax.crypto.spec.SecretKeySpec,
+        onComplete: (Boolean) -> Unit
+    ) {
+        thread {
+            val ok = runCatching {
+                val presignedUrl = getR2PresignedUrl("PUT", objectKey) ?: return@runCatching false
+                val raw = file.readBytes()
+                val encrypted = MitravaCrypto.encryptBytes(raw, key)
+                val conn = (URL(presignedUrl)
+                    .openConnection() as HttpURLConnection).apply {
+                    requestMethod = "PUT"
+                    setRequestProperty("Content-Type", "application/octet-stream")
+                    doOutput = true
+                    setFixedLengthStreamingMode(encrypted.size)
+                    connectTimeout = 15000
+                    readTimeout = 60000
+                }
+                conn.outputStream.use { it.write(encrypted) }
+                val code = conn.responseCode
+                conn.disconnect()
+                code in 200..299
+            }.getOrDefault(false)
+            onComplete(ok)
+        }
+    }
+
     fun uploadToR2(objectKey: String, bytes: ByteArray, onComplete: (Boolean) -> Unit) {
         thread {
             val ok = runCatching {
@@ -489,8 +518,8 @@ object MitravaBackend {
                     requestMethod = "PUT"
                     setRequestProperty("Content-Type", "application/octet-stream")
                     doOutput = true
-                    connectTimeout = 5000
-                    readTimeout = 10000
+                    connectTimeout = 15000
+                    readTimeout = 60000
                 }
                 conn.outputStream.use { it.write(bytes) }
                 val code = conn.responseCode
@@ -508,8 +537,8 @@ object MitravaBackend {
                 val conn = (URL(presignedUrl)
                     .openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
-                    connectTimeout = 5000
-                    readTimeout = 10000
+                    connectTimeout = 15000
+                    readTimeout = 60000
                 }
                 val code = conn.responseCode
                 val data = if (code in 200..299) conn.inputStream.use { it.readBytes() } else {
@@ -540,8 +569,8 @@ object MitravaBackend {
                     requestMethod = "POST"
                     setRequestProperty("Content-Type", "application/json")
                     doOutput = true
-                    connectTimeout = 5000
-                    readTimeout = 5000
+                    connectTimeout = 15000
+                    readTimeout = 15000
                 }
                 OutputStreamWriter(conn.outputStream).use { it.write(payload) }
                 val code = conn.responseCode
@@ -567,8 +596,8 @@ object MitravaBackend {
                     requestMethod = "POST"
                     setRequestProperty("Content-Type", "application/json")
                     doOutput = true
-                    connectTimeout = 5000
-                    readTimeout = 5000
+                    connectTimeout = 15000
+                    readTimeout = 15000
                 }
                 OutputStreamWriter(conn.outputStream).use { it.write(payload) }
                 val code = conn.responseCode
@@ -600,8 +629,8 @@ object MitravaBackend {
                     requestMethod = "POST"
                     setRequestProperty("Content-Type", "application/json")
                     doOutput = true
-                    connectTimeout = 5000
-                    readTimeout = 5000
+                    connectTimeout = 15000
+                    readTimeout = 15000
                 }
                 OutputStreamWriter(conn.outputStream).use { it.write(payload) }
                 val code = conn.responseCode
@@ -646,8 +675,8 @@ object MitravaBackend {
                     requestMethod = "POST"
                     setRequestProperty("Content-Type", "application/json")
                     doOutput = true
-                    connectTimeout = 5000
-                    readTimeout = 5000
+                    connectTimeout = 15000
+                    readTimeout = 15000
                 }
                 OutputStreamWriter(conn.outputStream).use { it.write(payload) }
                 val code = conn.responseCode

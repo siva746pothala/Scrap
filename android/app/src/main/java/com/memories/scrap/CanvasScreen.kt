@@ -1,4 +1,4 @@
-package com.memories.scrap
+﻿package com.memories.scrap
 
 import android.content.Intent
 import android.graphics.Bitmap
@@ -9,8 +9,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.zIndex
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -55,6 +57,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,9 +80,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @Composable
@@ -105,6 +110,7 @@ fun CanvasScreen(
     var isRecordingAudio by remember { mutableStateOf(false) }
     var recordingSeconds by remember { mutableStateOf(0) }
     var pendingAdjustUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var pendingAdjustItemId by remember { mutableStateOf<Int?>(null) }
     var collageFilter by remember { mutableStateOf<CanvasItemType?>(null) }
     var backupPreview by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
@@ -231,6 +237,7 @@ fun CanvasScreen(
     }
 
     var activeItemId by remember { mutableStateOf<Int?>(null) }
+    var hasDraggedActiveItem by remember { mutableStateOf(false) }
     var pendingAttachPair by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var pendingDetachPair by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var canvasWidth by remember { mutableStateOf(0f) }
@@ -239,6 +246,7 @@ fun CanvasScreen(
         val spaceId = store.activeSpaceId
         if (spaceId.isNotBlank()) {
             store.setCanvasPresence(spaceId, true)
+            store.loadBoardStateFromPocketBase(spaceId)
             store.refreshSpaceMeta(spaceId)
         }
         val closeSse = if (spaceId.isNotBlank() && store.pbAuthToken.isNotBlank()) {
@@ -283,6 +291,36 @@ fun CanvasScreen(
     val photoWidthPx = with(density) { 210.dp.toPx() }
     val photoHeightPx = with(density) { 260.dp.toPx() }
 
+    val flyingEmojis = remember { mutableStateListOf<FlyingEmoji>() }
+    fun spawnFlyingEmojis(emoji: String) {
+        val baseId = System.currentTimeMillis()
+        repeat(12) { i ->
+            flyingEmojis.add(
+                FlyingEmoji(
+                    id = baseId + i,
+                    emoji = emoji,
+                    xFraction = 0.08f + (i / 11f) * 0.84f + (kotlin.random.Random.nextFloat() - 0.5f) * 0.08f,
+                    delayMs = (i % 4) * 90 + kotlin.random.Random.nextInt(0, 60),
+                    driftX = (kotlin.random.Random.nextFloat() - 0.5f) * 80f
+                )
+            )
+        }
+    }
+
+    val prevReactionCounts = remember(store.activeSpaceId) { mutableStateMapOf<Pair<Int, String>, Int>() }
+    androidx.compose.runtime.LaunchedEffect(visibleItems.map { it.id to it.reactions }) {
+        visibleItems.forEach { item ->
+            item.reactions.forEach { (emoji, count) ->
+                val key = item.id to emoji
+                val prev = prevReactionCounts[key]
+                if (prev != null && count > prev) {
+                    spawnFlyingEmojis(emoji)
+                }
+                prevReactionCounts[key] = count
+            }
+        }
+    }
+
     val isBlockedInRoom = store.isCurrentUserBlockedInSpace(space)
     Column(modifier = modifier.fillMaxSize()) {
         if (isBlockedInRoom) {
@@ -314,6 +352,7 @@ fun CanvasScreen(
                             val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
                             if (event.changes.size == 1 && event.changes[0].pressed && !event.changes[0].previousPressed) {
                                 activeItemId = null
+                                hasDraggedActiveItem = false
                             }
                         }
                     }
@@ -323,13 +362,16 @@ fun CanvasScreen(
                         while (true) {
                             val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Final)
                             if (event.changes.all { !it.pressed }) {
-                                activeItemId?.let { releasedId ->
-                                    val photoId = store.findOverlappingPhotoId(releasedId, photoWidthPx, photoHeightPx)
-                                    if (photoId != null) {
-                                        pendingAttachPair = releasedId to photoId
+                                if (hasDraggedActiveItem) {
+                                    activeItemId?.let { releasedId ->
+                                        val photoId = store.findOverlappingPhotoId(releasedId, photoWidthPx, photoHeightPx)
+                                        if (photoId != null) {
+                                            pendingAttachPair = releasedId to photoId
+                                        }
                                     }
                                 }
                                 activeItemId = null
+                                hasDraggedActiveItem = false
                             }
                         }
                     }
@@ -338,6 +380,9 @@ fun CanvasScreen(
                     detectTransformGestures { _, pan, zoomChange, rotationChange ->
                         val targetId = activeItemId
                         if (targetId != null) {
+                            if (pan.getDistance() > 2f) {
+                                hasDraggedActiveItem = true
+                            }
                             store.updateItemTransform(
                                 targetId,
                                 pan.x / zoom,
@@ -398,6 +443,7 @@ fun CanvasScreen(
                 visibleItems.sortedBy { it.type != CanvasItemType.POLAROID }.forEach { item ->
                     CanvasItemView(
                         item = item,
+                        isUploading = store.pendingR2Uploads.containsKey(item.id),
                         onTouchStart = { activeItemId = item.id },
                         onTransform = { dx, dy, s, r ->
                             store.updateItemTransform(item.id, dx, dy, s, r)
@@ -407,12 +453,54 @@ fun CanvasScreen(
                         },
                         onUpdateBorder = { border -> store.updateItemBorder(item.id, border) },
                         onUpdateFilter = { filter -> store.updateItemFilter(item.id, filter) },
+                        onToggleReaction = { emoji ->
+                            store.toggleReaction(item.id, emoji)
+                            spawnFlyingEmojis(emoji)
+                        },
                         onReact = { emoji -> store.addReaction(item.id, emoji) },
                         onDelete = { store.removeCanvasItem(item.id) },
                         onReport = { store.reportItem(item.id, item.author) },
                         onBlockUser = { store.blockUser(item.author) },
-                        onEditCaption = { newCaption -> store.updateItemCaption(item.id, newCaption) }
+                        onEditCaption = { newCaption -> store.updateItemCaption(item.id, newCaption) },
+                        onAdjustPhoto = {
+                            pendingAdjustItemId = item.id
+                            pendingAdjustUri = item.imageUri
+                        }
                     )
+                }
+            }
+
+            if (flyingEmojis.isNotEmpty() && canvasHeight > 0f && canvasWidth > 0f) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    flyingEmojis.forEach { fe ->
+                        androidx.compose.runtime.key(fe.id) {
+                            val progress = remember { androidx.compose.animation.core.Animatable(0f) }
+                            androidx.compose.runtime.LaunchedEffect(fe.id) {
+                                kotlinx.coroutines.delay(fe.delayMs.toLong())
+                                progress.animateTo(
+                                    targetValue = 1f,
+                                    animationSpec = androidx.compose.animation.core.tween(
+                                        durationMillis = 1800,
+                                        easing = androidx.compose.animation.core.FastOutSlowInEasing
+                                    )
+                                )
+                                flyingEmojis.remove(fe)
+                            }
+                            val p = progress.value
+                            val startY = canvasHeight * 0.92f
+                            val yPx = startY - (p * canvasHeight * 0.88f)
+                            val xPx = (fe.xFraction * canvasWidth) + (fe.driftX * kotlin.math.sin(p * Math.PI.toFloat() * 2f))
+                            val alpha = if (p < 0.15f) p / 0.15f else if (p > 0.75f) (1f - p) / 0.25f else 1f
+                            val scale = 0.8f + (0.5f * kotlin.math.sin(p * Math.PI.toFloat()))
+                            Text(
+                                text = fe.emoji,
+                                fontSize = 30.sp,
+                                modifier = Modifier
+                                    .offset { IntOffset(xPx.roundToInt(), yPx.roundToInt()) }
+                                    .graphicsLayer(alpha = alpha.coerceIn(0f, 1f), scaleX = scale, scaleY = scale)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -429,9 +517,12 @@ fun CanvasScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    TextButton(onClick = { store.shiftSelectedDate(-1) }) { Text("◀") }
+                    TextButton(onClick = { store.shiftSelectedDate(-1) }) { Text("<") }
+                    val displayDate = store.selectedDateKey.split("-").let { p ->
+                        if (p.size == 3) "${p[2]}-${p[1]}-${p[0]}" else store.selectedDateKey
+                    }
                     Text(
-                        text = if (store.selectedDateKey == store.todayDateKey()) "Today (${store.selectedDateKey})" else store.selectedDateKey,
+                        text = if (store.selectedDateKey == store.todayDateKey()) "Today ($displayDate)" else displayDate,
                         style = MaterialTheme.typography.labelLarge,
                         modifier = Modifier.clickable {
                             val parts = store.selectedDateKey.split("-")
@@ -450,7 +541,7 @@ fun CanvasScreen(
                             ).show()
                         }
                     )
-                    TextButton(onClick = { store.shiftSelectedDate(1) }) { Text("▶") }
+                    TextButton(onClick = { store.shiftSelectedDate(1) }) { Text(">") }
                 }
             }
 
@@ -524,7 +615,7 @@ fun CanvasScreen(
             }) { Text("Photo Sticker") }
             OutlinedButton(onClick = { showDoodleDialog = true }) { Text("Doodle") }
             OutlinedButton(onClick = { showAudioDialog = true }) {
-                Text(if (isRecordingAudio) "● Recording" else "Audio")
+                Text(if (isRecordingAudio) "\u25CF Recording" else "Audio")
             }
             OutlinedButton(onClick = {
                 val values = android.content.ContentValues().apply {
@@ -552,7 +643,7 @@ fun CanvasScreen(
             }
             if (space.members.size > 1) {
                 OutlinedButton(onClick = { showMembersDialog = true }) {
-                    Text("● Members (${space.members.size})")
+                    Text("\u25CF Members (${space.members.size})")
                 }
             }
             OutlinedButton(onClick = {
@@ -575,7 +666,7 @@ fun CanvasScreen(
         val meKey = store.userId.ifBlank { store.userName.ifBlank { "You" } }
         AlertDialog(
             onDismissRequest = { showMembersDialog = false },
-            title = { Text("Group Members (${space.members.size})") },
+            title = { Text("\u25CF Members (${space.members.size})") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     space.members.forEach { member ->
@@ -631,7 +722,7 @@ fun CanvasScreen(
                                         style = MaterialTheme.typography.bodyMedium
                                     )
                                     Text(
-                                        if (member.online) "● Active" else "Offline",
+                                        if (member.online) "\u25CF Active" else "Offline",
                                         color = if (member.online) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurfaceVariant,
                                         style = MaterialTheme.typography.labelSmall
                                     )
@@ -681,7 +772,7 @@ fun CanvasScreen(
                         text = if (isRecordingAudio) {
                             val mins = recordingSeconds / 60
                             val secs = recordingSeconds % 60
-                            "● Recording... %02d:%02d / 00:15".format(mins, secs)
+                            "\u25CF Recording... %02d:%02d / 00:15".format(mins, secs)
                         } else {
                             "Max 15 seconds"
                         },
@@ -776,23 +867,40 @@ fun CanvasScreen(
     pendingAdjustUri?.let { uri ->
         PhotoAdjustDialog(
             uri = uri,
-            onDismiss = { pendingAdjustUri = null },
+            onDismiss = {
+                pendingAdjustUri = null
+                pendingAdjustItemId = null
+            },
             onConfirm = { caption, filter, border, zoomScale, rotationDeg, ox, oy ->
-                store.addCanvasItem(
-                    CanvasItem(
-                        id = 0,
-                        type = CanvasItemType.POLAROID,
-                        title = caption.trim(),
-                        imageUri = uri,
+                val editId = pendingAdjustItemId
+                if (editId != null) {
+                    store.updateItemAdjustments(
+                        itemId = editId,
+                        caption = caption.trim(),
                         border = border,
                         filter = filter,
-                        scale = 1f,
                         rotation = rotationDeg,
                         imageOffsetX = ox,
                         imageOffsetY = oy
                     )
-                )
+                } else {
+                    store.addCanvasItem(
+                        CanvasItem(
+                            id = 0,
+                            type = CanvasItemType.POLAROID,
+                            title = caption.trim(),
+                            imageUri = uri,
+                            border = border,
+                            filter = filter,
+                            scale = 1f,
+                            rotation = rotationDeg,
+                            imageOffsetX = ox,
+                            imageOffsetY = oy
+                        )
+                    )
+                }
                 pendingAdjustUri = null
+                pendingAdjustItemId = null
             }
         )
     }
@@ -806,7 +914,7 @@ fun CanvasScreen(
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
-                    label = { Text("Sticker text") },
+                    label = { Text("\u25CF") },
                     modifier = Modifier.fillMaxWidth()
                 )
             },
@@ -824,13 +932,13 @@ fun CanvasScreen(
 
     if (showStickerDialog) {
         val emojis = listOf(
-            "😀", "😂", "🥰", "😍", "🤩", "😎", "🥳", "😭", "🤯", "🤗",
-            "❤️", "💖", "🧡", "💛", "💚", "💙", "💜", "🤍", "💔", "❣️",
-            "✨", "🔥", "🎉", "🎊", "🎈", "🎁", "🏆", "⭐", "🌟", "💫",
-            "📸", "🎥", "🎵", "🎶", "🎨", "✈️", "🚗", "🏖️", "🏔️", "🏕️",
-            "🌙", "☀️", "🌈", "🌸", "🌻", "🌹", "🍀", "🦋", "🐾", "🌊",
-            "☕", "🍕", "🍔", "🍰", "🍦", "🍩", "🍓", "🥂", "🍿", "🍫",
-            "👍", "👏", "🙌", "🫶", "🤝", "✌️", "🤞", "🙏", "💪", "👀"
+            "\uD83D\uDE00", "\uD83D\uDE02", "\uD83E\uDD70", "\uD83D\uDE0D", "\uD83E\uDD29", "\uD83D\uDE0E", "\uD83E\uDD73", "\uD83D\uDE2D", "\uD83E\uDD2F", "\uD83E\uDD17",
+            "\u2764\uFE0F", "\uD83D\uDC96", "\uD83E\uDDE1", "\uD83D\uDC9B", "\uD83D\uDC9A", "\uD83D\uDC99", "\uD83D\uDC9C", "\uD83E\uDD0D", "\uD83D\uDC94", "\u2763\uFE0F",
+            "\u2728", "\uD83D\uDD25", "\uD83C\uDF89", "\uD83C\uDF8A", "\uD83C\uDF88", "\uD83C\uDF81", "\uD83C\uDFC6", "\u2B50", "\uD83C\uDF1F", "\uD83D\uDCAB",
+            "\uD83D\uDCF8", "\uD83C\uDFA5", "\uD83C\uDFB5", "\uD83C\uDFB6", "\uD83C\uDFA8", "\u2708\uFE0F", "\uD83D\uDE97", "\uD83C\uDFD6\uFE0F", "\uD83C\uDFDC\uFE0F", "\uD83C\uDFD5\uFE0F",
+            "\uD83C\uDF19", "\u2600\uFE0F", "\uD83C\uDF08", "\uD83C\uDF38", "\uD83C\uDF3B", "\uD83C\uDF39", "\uD83C\uDF40", "\uD83E\uDD8B", "\uD83D\uDC3E", "\uD83C\uDF0A",
+            "\u2615", "\uD83C\uDF55", "\uD83C\uDF54", "\uD83C\uDF70", "\uD83C\uDF66", "\uD83C\uDF69", "\uD83C\uDF53", "\uD83E\uDD42", "\uD83C\uDF7F", "\uD83C\uDF6B",
+            "\uD83D\uDC4D", "\uD83D\uDC4F", "\uD83D\uDE4C", "\uD83E\uDEF6", "\uD83E\uDD1D", "\u270C\uFE0F", "\uD83E\uDD1E", "\uD83D\uDE4F", "\uD83D\uDCAA", "\uD83D\uDC40"
         )
         AlertDialog(
             onDismissRequest = { showStickerDialog = false },
@@ -893,16 +1001,19 @@ fun CanvasScreen(
 @Composable
 private fun CanvasItemView(
     item: CanvasItem,
+    isUploading: Boolean = false,
     onTouchStart: () -> Unit,
     onTransform: (dx: Float, dy: Float, scale: Float, rotation: Float) -> Unit,
     onDetachSticker: (stickerId: Int) -> Unit = {},
     onUpdateBorder: (PolaroidBorder) -> Unit = {},
     onUpdateFilter: (PhotoFilter) -> Unit = {},
+    onToggleReaction: (String) -> Unit = {},
     onReact: (String) -> Unit,
     onDelete: () -> Unit,
     onReport: () -> Unit,
     onBlockUser: () -> Unit = {},
-    onEditCaption: (String) -> Unit = {}
+    onEditCaption: (String) -> Unit = {},
+    onAdjustPhoto: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val bitmap: ImageBitmap? = remember(item.imageUri) {
@@ -946,6 +1057,7 @@ private fun CanvasItemView(
     var showLongPressMenu by remember { mutableStateOf(false) }
     var showCaptionDialog by remember { mutableStateOf(false) }
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val lpScope = rememberCoroutineScope()
 
     Box(
         modifier = Modifier
@@ -953,27 +1065,29 @@ private fun CanvasItemView(
             .graphicsLayer(scaleX = item.scale, scaleY = item.scale, rotationZ = item.rotation)
             .pointerInput(item.id) {
                 awaitPointerEventScope {
-                    var downTime = 0L
                     var downPos = Offset.Zero
-                    var longPressTriggered = false
+                    var lpJob: kotlinx.coroutines.Job? = null
                     while (true) {
                         val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
                         if (event.changes.any { it.pressed && !it.previousPressed }) {
                             onTouchStart()
+                            lpJob?.cancel()
                             if (event.changes.size == 1) {
-                                downTime = System.currentTimeMillis()
                                 downPos = event.changes[0].position
-                                longPressTriggered = false
+                                lpJob = lpScope.launch {
+                                    kotlinx.coroutines.delay(maxOf(viewConfiguration.longPressTimeoutMillis, 550L))
+                                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                    showLongPressMenu = true
+                                }
                             }
-                        } else if (event.changes.size == 1 && event.changes[0].pressed && !longPressTriggered) {
-                            val c = event.changes[0]
-                            val moved = (c.position - downPos).getDistance()
+                        } else if (event.changes.size != 1 || event.changes.none { it.pressed }) {
+                            lpJob?.cancel()
+                            lpJob = null
+                        } else {
+                            val moved = (event.changes[0].position - downPos).getDistance()
                             if (moved > viewConfiguration.touchSlop) {
-                                longPressTriggered = true
-                            } else if (System.currentTimeMillis() - downTime >= viewConfiguration.longPressTimeoutMillis) {
-                                longPressTriggered = true
-                                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                                showLongPressMenu = true
+                                lpJob?.cancel()
+                                lpJob = null
                             }
                         }
                     }
@@ -982,6 +1096,24 @@ private fun CanvasItemView(
             .width(210.dp)
     ) {
         var menuCategory by remember { mutableStateOf<String?>(null) }
+        if (isUploading) {
+            androidx.compose.material3.Surface(
+                shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.65f),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .zIndex(10f)
+            ) {
+                androidx.compose.material3.CircularProgressIndicator(
+                    modifier = Modifier
+                        .padding(4.dp)
+                        .size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = Color.White
+                )
+            }
+        }
         androidx.compose.material3.DropdownMenu(
             expanded = showLongPressMenu,
             onDismissRequest = {
@@ -992,12 +1124,12 @@ private fun CanvasItemView(
             when (menuCategory) {
                 "border" -> {
                     androidx.compose.material3.DropdownMenuItem(
-                        text = { Text("← Back") },
+                        text = { Text("\u2190 Back") },
                         onClick = { menuCategory = null }
                     )
                     PolaroidBorder.entries.forEach { border ->
                         androidx.compose.material3.DropdownMenuItem(
-                            text = { Text((if (item.border == border) "✓ " else "") + border.label) },
+                            text = { Text((if (item.border == border) "\u2713 " else "") + border.label) },
                             onClick = {
                                 showLongPressMenu = false
                                 menuCategory = null
@@ -1008,12 +1140,12 @@ private fun CanvasItemView(
                 }
                 "filter" -> {
                     androidx.compose.material3.DropdownMenuItem(
-                        text = { Text("← Back") },
+                        text = { Text("\u2190 Back") },
                         onClick = { menuCategory = null }
                     )
                     PhotoFilter.entries.forEach { filter ->
                         androidx.compose.material3.DropdownMenuItem(
-                            text = { Text((if (item.filter == filter) "✓ " else "") + filter.label) },
+                            text = { Text((if (item.filter == filter) "\u2713 " else "") + filter.label) },
                             onClick = {
                                 showLongPressMenu = false
                                 menuCategory = null
@@ -1023,18 +1155,73 @@ private fun CanvasItemView(
                     }
                 }
                 else -> {
+                    if (item.type == CanvasItemType.POLAROID && item.imageUri != null) {
+                        androidx.compose.material3.DropdownMenuItem(
+                            text = { Text("Adjust Photo") },
+                            onClick = {
+                                showLongPressMenu = false
+                                menuCategory = null
+                                onAdjustPhoto()
+                            }
+                        )
+                        val saveCtx = androidx.compose.ui.platform.LocalContext.current
+                        androidx.compose.material3.DropdownMenuItem(
+                            text = { Text("Save to Gallery") },
+                            onClick = {
+                                showLongPressMenu = false
+                                menuCategory = null
+                                val uriToSave = item.imageUri
+                                if (uriToSave != null) {
+                                    kotlin.concurrent.thread {
+                                        runCatching {
+                                            val bytes = saveCtx.contentResolver.openInputStream(uriToSave)?.use { it.readBytes() } ?: return@runCatching
+                                            val values = android.content.ContentValues().apply {
+                                                put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, "mitrava_${item.id}_${System.currentTimeMillis()}.jpg")
+                                                put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                                                    put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "${android.os.Environment.DIRECTORY_PICTURES}/Mitrava")
+                                                }
+                                            }
+                                            val outUri = saveCtx.contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@runCatching
+                                            saveCtx.contentResolver.openOutputStream(outUri)?.use { it.write(bytes) }
+                                        }
+                                    }
+                                }
+                            }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("\u2764\uFE0F", "\uD83D\uDE02", "\uD83D\uDD25", "\uD83D\uDE0D", "\uD83D\uDC4D").forEach { emoji ->
+                            Text(
+                                text = emoji,
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier
+                                    .clickable {
+                                        showLongPressMenu = false
+                                        menuCategory = null
+                                        onToggleReaction(emoji)
+                                    }
+                                    .padding(4.dp)
+                            )
+                        }
+                    }
                     if (item.type == CanvasItemType.POLAROID) {
                         androidx.compose.material3.DropdownMenuItem(
-                            text = { Text("Border (${item.border.label}) ▸") },
+                            text = { Text("Border (${item.border.label}) \u25B8") },
                             onClick = { menuCategory = "border" }
                         )
                         androidx.compose.material3.DropdownMenuItem(
-                            text = { Text("Filter (${item.filter.label}) ▸") },
+                            text = { Text("Filter (${item.filter.label}) \u25B8") },
                             onClick = { menuCategory = "filter" }
                         )
                     }
                     androidx.compose.material3.DropdownMenuItem(
-                        text = { Text("Rotate 90°") },
+                        text = { Text("Rotate 90\u00B0") },
                         onClick = {
                             showLongPressMenu = false
                             menuCategory = null
@@ -1165,7 +1352,7 @@ private fun CanvasItemView(
                                     OutlinedTextField(
                                         value = draft,
                                         onValueChange = { draft = it },
-                                        label = { Text("Caption") },
+                                        label = { Text("\u25CF") },
                                         modifier = Modifier.fillMaxWidth()
                                     )
                                 },
@@ -1236,7 +1423,7 @@ private fun CanvasItemView(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    "◉",
+                                    "\u25C9",
                                     color = Color(0xFF3E2723),
                                     style = MaterialTheme.typography.headlineSmall,
                                     modifier = Modifier.graphicsLayer(rotationZ = if (isPlaying) reelAngle else 0f)
@@ -1248,7 +1435,7 @@ private fun CanvasItemView(
                                         .background(Color(0xFF8D6E63), RoundedCornerShape(3.dp))
                                 )
                                 Text(
-                                    "◉",
+                                    "\u25C9",
                                     color = Color(0xFF3E2723),
                                     style = MaterialTheme.typography.headlineSmall,
                                     modifier = Modifier.graphicsLayer(rotationZ = if (isPlaying) reelAngle else 0f)
@@ -1273,7 +1460,7 @@ private fun CanvasItemView(
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(if (isPlaying) "⏹ Stop Tape" else "▶ Play Tape")
+                                Text(if (isPlaying) "\u23F9 Stop Tape" else "\u25B6 Play Tape")
                             }
                         }
                     }
@@ -1298,7 +1485,7 @@ private fun CanvasItemView(
                                     Text(if (isMinimized) "Expand" else "Min")
                                 }
                                 TextButton(onClick = { isFullscreen = true }) {
-                                    Text("⛶")
+                                    Text("\u26F6")
                                 }
                             }
                         }
@@ -1357,7 +1544,7 @@ private fun CanvasItemView(
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(if (isPlaying) "⏸ Pause" else "▶ Play Video")
+                                Text(if (isPlaying) "\u23F8 Pause" else "\u25B6 Play Video")
                             }
                         }
                         if (isFullscreen && item.imageUri != null) {
@@ -1390,12 +1577,93 @@ private fun CanvasItemView(
                         }
                     }
                     else -> {
+                    if (item.type == CanvasItemType.POLAROID && item.imageUri != null) {
+                        androidx.compose.material3.DropdownMenuItem(
+                            text = { Text("Adjust Photo") },
+                            onClick = {
+                                showLongPressMenu = false
+                                menuCategory = null
+                                onAdjustPhoto()
+                            }
+                        )
+                        val saveCtx = androidx.compose.ui.platform.LocalContext.current
+                        androidx.compose.material3.DropdownMenuItem(
+                            text = { Text("Save to Gallery") },
+                            onClick = {
+                                showLongPressMenu = false
+                                menuCategory = null
+                                val uriToSave = item.imageUri
+                                if (uriToSave != null) {
+                                    kotlin.concurrent.thread {
+                                        runCatching {
+                                            val bytes = saveCtx.contentResolver.openInputStream(uriToSave)?.use { it.readBytes() } ?: return@runCatching
+                                            val values = android.content.ContentValues().apply {
+                                                put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, "mitrava_${item.id}_${System.currentTimeMillis()}.jpg")
+                                                put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                                                    put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "${android.os.Environment.DIRECTORY_PICTURES}/Mitrava")
+                                                }
+                                            }
+                                            val outUri = saveCtx.contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@runCatching
+                                            saveCtx.contentResolver.openOutputStream(outUri)?.use { it.write(bytes) }
+                                        }
+                                    }
+                                }
+                            }
+                        )
+                    }
                         if (item.title.isNotBlank()) {
                             Text(item.title, color = fgColor, style = MaterialTheme.typography.titleSmall)
                         }
                         if (item.body.isNotBlank()) {
                             Text(item.body, color = fgColor.copy(alpha = 0.8f), style = MaterialTheme.typography.bodySmall)
                         }
+                    }
+                }
+                if (item.reactions.isNotEmpty()) {
+                    var reactionDetailEmoji by remember { mutableStateOf<String?>(null) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        item.reactions.entries.filter { it.value > 0 }.forEach { (emoji, count) ->
+                            androidx.compose.material3.Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                                modifier = Modifier.clickable { reactionDetailEmoji = emoji }
+                            ) {
+                                Text(
+                                    text = "$emoji $count",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                    reactionDetailEmoji?.let { emoji ->
+                        val who = item.reactionUsers[emoji].orEmpty()
+                        AlertDialog(
+                            onDismissRequest = { reactionDetailEmoji = null },
+                            title = { Text("$emoji Reactions") },
+                            text = {
+                                Text(
+                                    if (who.isEmpty()) "No details available."
+                                    else who.joinToString("\n") { "\u2022 $it" }
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    onToggleReaction(emoji)
+                                    reactionDetailEmoji = null
+                                }) { Text("Toggle Mine") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { reactionDetailEmoji = null }) { Text("Close") }
+                            }
+                        )
                     }
                 }
             }
@@ -1477,7 +1745,7 @@ private fun CanvasItemView(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    "◉",
+                                    "\u25C9",
                                     color = Color(0xFF3E2723),
                                     style = MaterialTheme.typography.headlineSmall,
                                     modifier = Modifier.graphicsLayer(rotationZ = if (isPlaying) reelAngle else 0f)
@@ -1489,7 +1757,7 @@ private fun CanvasItemView(
                                         .background(Color(0xFF8D6E63), RoundedCornerShape(3.dp))
                                 )
                                 Text(
-                                    "◉",
+                                    "\u25C9",
                                     color = Color(0xFF3E2723),
                                     style = MaterialTheme.typography.headlineSmall,
                                     modifier = Modifier.graphicsLayer(rotationZ = if (isPlaying) reelAngle else 0f)
@@ -1514,7 +1782,7 @@ private fun CanvasItemView(
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(if (isPlaying) "⏹ Stop Tape" else "▶ Play Tape")
+                                Text(if (isPlaying) "\u23F9 Stop Tape" else "\u25B6 Play Tape")
                             }
                         }
                     }
@@ -1539,7 +1807,7 @@ private fun CanvasItemView(
                                     Text(if (isMinimized) "Expand" else "Min")
                                 }
                                 TextButton(onClick = { isFullscreen = true }) {
-                                    Text("⛶")
+                                    Text("\u26F6")
                                 }
                             }
                         }
@@ -1598,7 +1866,7 @@ private fun CanvasItemView(
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(if (isPlaying) "⏸ Pause" else "▶ Play Video")
+                                Text(if (isPlaying) "\u23F8 Pause" else "\u25B6 Play Video")
                             }
                         }
                         if (isFullscreen && item.imageUri != null) {
@@ -1630,7 +1898,42 @@ private fun CanvasItemView(
                             }
                         }
                     }
-                    else -> {}
+                    else -> {
+                    if (item.type == CanvasItemType.POLAROID && item.imageUri != null) {
+                        androidx.compose.material3.DropdownMenuItem(
+                            text = { Text("Adjust Photo") },
+                            onClick = {
+                                showLongPressMenu = false
+                                menuCategory = null
+                                onAdjustPhoto()
+                            }
+                        )
+                        val saveCtx = androidx.compose.ui.platform.LocalContext.current
+                        androidx.compose.material3.DropdownMenuItem(
+                            text = { Text("Save to Gallery") },
+                            onClick = {
+                                showLongPressMenu = false
+                                menuCategory = null
+                                val uriToSave = item.imageUri
+                                if (uriToSave != null) {
+                                    kotlin.concurrent.thread {
+                                        runCatching {
+                                            val bytes = saveCtx.contentResolver.openInputStream(uriToSave)?.use { it.readBytes() } ?: return@runCatching
+                                            val values = android.content.ContentValues().apply {
+                                                put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, "mitrava_${item.id}_${System.currentTimeMillis()}.jpg")
+                                                put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                                                    put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "${android.os.Environment.DIRECTORY_PICTURES}/Mitrava")
+                                                }
+                                            }
+                                            val outUri = saveCtx.contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@runCatching
+                                            saveCtx.contentResolver.openOutputStream(outUri)?.use { it.write(bytes) }
+                                        }
+                                    }
+                                }
+                            }
+                        )
+                    }}
                 }
             }
         }
@@ -1662,6 +1965,14 @@ private fun trimTransparentMargins(fg: Bitmap): Bitmap {
         fg
     }
 }
+
+private data class FlyingEmoji(
+    val id: Long,
+    val emoji: String,
+    val xFraction: Float,
+    val delayMs: Int,
+    val driftX: Float
+)
 
 private fun photoColorFilter(filter: PhotoFilter): ColorFilter? = when (filter) {
     PhotoFilter.NORMAL -> null
@@ -1828,7 +2139,7 @@ private fun DoodleDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(Color(0xFF22D3EE), Color(0xFFF43F5E), Color(0xFFFBBF24), Color.White).forEach { c ->
-                        FilterChip(selected = brushColor == c, onClick = { brushColor = c }, label = { Text("●", color = c) })
+                        FilterChip(selected = brushColor == c, onClick = { brushColor = c }, label = { Text("â—", color = c) })
                     }
                 }
                 Canvas(
@@ -1883,7 +2194,7 @@ private fun ConnectionEditorDialog(
         title = { Text("Bezier Connection Editor") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Connect '${items[0].title}' → '${items[1].title}'")
+                Text("Connect '${items[0].title}' \u2192 '${items[1].title}'")
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1970,7 +2281,7 @@ internal fun PhotoAdjustDialog(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     OutlinedButton(onClick = { rotation = (rotation + 90f) % 360f }) {
-                        Text("Rotate ${rotation.toInt()}°")
+                        Text("Rotate ${rotation.toInt()}\u00B0")
                     }
                     PhotoFilter.entries.forEach { f ->
                         FilterChip(selected = filter == f, onClick = { filter = f }, label = { Text(f.label) })
@@ -1987,7 +2298,7 @@ internal fun PhotoAdjustDialog(
                 OutlinedTextField(
                     value = caption,
                     onValueChange = { caption = it },
-                    label = { Text("Caption") },
+                    label = { Text("\u25CF") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )

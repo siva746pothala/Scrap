@@ -180,6 +180,7 @@ class MitravaStore(context: Context) {
     }
 
     fun loadRoomsFromPocketBase() {
+        pruneLocalCache()
         if (pbAuthToken.isBlank() || userId.isBlank()) return
         kotlin.concurrent.thread {
             runCatching {
@@ -523,6 +524,27 @@ class MitravaStore(context: Context) {
                     imageUri = initialUri,
                     border = border,
                     filter = filter,
+                    reactions = buildMap {
+                        val rObj = obj.optJSONObject("reactions")
+                        if (rObj != null) {
+                            rObj.keys().forEach { k ->
+                                val v = rObj.optInt(k, 0)
+                                if (v > 0) put(k, v)
+                            }
+                        }
+                    },
+                    reactionUsers = buildMap {
+                        val ruObj = obj.optJSONObject("reactionUsers")
+                        if (ruObj != null) {
+                            ruObj.keys().forEach { k ->
+                                val arr = ruObj.optJSONArray(k)
+                                if (arr != null) {
+                                    val users = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+                                    if (users.isNotEmpty()) put(k, users)
+                                }
+                            }
+                        }
+                    },
                     attachedStickers = attachedList,
                     dateKey = obj.optString("dateKey").ifBlank { todayDateKey() }
                 )
@@ -536,9 +558,18 @@ class MitravaStore(context: Context) {
                         list[existingIdx] = item.copy(imageUri = existing.imageUri ?: item.imageUri)
                     }
                     if (itemId >= nextId) nextId = itemId + 1
+                    if (r2Key != null) pendingR2Uploads.remove(itemId)
                 }
                 if (initialUri == null && r2Key != null) {
-                    fetchAndDecryptToCache(r2Key, "item_${spaceId}_${itemId}.jpg") { uri ->
+                    fetchAndDecryptToCache(
+                        objectKey = r2Key,
+                        targetFileName = "item_${spaceId}_${itemId}.jpg",
+                        onFailed = {
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                spaceItems[spaceId]?.removeAll { it.id == itemId && it.imageUri == null }
+                            }
+                        }
+                    ) { uri ->
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
                             val list = spaceItems[spaceId] ?: return@post
                             val idx = list.indexOfFirst { it.id == itemId }
@@ -551,7 +582,7 @@ class MitravaStore(context: Context) {
             }
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 val list = spaceItems.getOrPut(spaceId) { mutableStateListOf() }
-                list.removeAll { it.id !in remoteIds }
+                list.removeAll { it.id !in remoteIds && !pendingR2Uploads.containsKey(it.id) }
             }
         }
     }
@@ -771,7 +802,14 @@ class MitravaStore(context: Context) {
             )
         }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
         if (raw.size <= maxBytes && orientation == android.media.ExifInterface.ORIENTATION_NORMAL) return raw
-        val decoded = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return raw
+        val boundsOpts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, boundsOpts)
+        var sampleSize = 1
+        while (boundsOpts.outWidth / sampleSize > maxDim * 2 || boundsOpts.outHeight / sampleSize > maxDim * 2) {
+            sampleSize *= 2
+        }
+        val decodeOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decoded = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, decodeOpts) ?: return raw
         val matrix = android.graphics.Matrix()
         when (orientation) {
             android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
@@ -822,26 +860,68 @@ class MitravaStore(context: Context) {
         }
     }
 
-    private fun fetchAndDecryptToCache(objectKey: String, targetFileName: String, onUriReady: (Uri) -> Unit) {
-        MitravaBackend.downloadFromR2(objectKey) { encrypted ->
-            if (encrypted == null) return@downloadFromR2
-            val key = getEncryptionKey()
-            val decrypted = runCatching { MitravaCrypto.decryptBytes(encrypted, key) }.getOrNull() ?: return@downloadFromR2
-            val file = java.io.File(appContext.cacheDir, targetFileName)
-            runCatching { file.writeBytes(decrypted) }.onSuccess {
-                onUriReady(Uri.fromFile(file))
+    val pendingR2Uploads = mutableStateMapOf<Int, Boolean>()
+
+    private fun saveToMitravaGallery(bytes: ByteArray, displayName: String) {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) return
+        runCatching {
+            val resolver = appContext.contentResolver
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                put(
+                    android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                    "${android.os.Environment.DIRECTORY_PICTURES}/Mitrava"
+                )
             }
+            val uri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return@runCatching
+            resolver.openOutputStream(uri)?.use { it.write(bytes) }
         }
     }
 
+    private fun fetchAndDecryptToCache(
+        objectKey: String,
+        targetFileName: String,
+        onFailed: () -> Unit = {},
+        onUriReady: (Uri) -> Unit
+    ) {
+        fun attemptDownload(attempt: Int) {
+            MitravaBackend.downloadFromR2(objectKey) { encrypted ->
+                if (encrypted == null) {
+                    if (attempt < 3) {
+                        syncHandler.postDelayed({ attemptDownload(attempt + 1) }, attempt * 2000L)
+                    } else {
+                        onFailed()
+                    }
+                    return@downloadFromR2
+                }
+                val key = getEncryptionKey()
+                val decrypted = runCatching { MitravaCrypto.decryptBytes(encrypted, key) }.getOrNull() ?: run {
+                    onFailed()
+                    return@downloadFromR2
+                }
+                val file = java.io.File(appContext.cacheDir, targetFileName)
+                runCatching { file.writeBytes(decrypted) }.onSuccess {
+                    onUriReady(Uri.fromFile(file))
+                }.onFailure {
+                    onFailed()
+                }
+            }
+        }
+        attemptDownload(1)
+    }
+
+    private val mediaUploadExecutor = java.util.concurrent.Executors.newFixedThreadPool(2)
+
     private fun uploadEncryptedMediaToR2(uri: Uri, objectKey: String, onDone: (Boolean) -> Unit = {}) {
         r2Status = "Encrypting & uploading to R2..."
-        kotlin.concurrent.thread {
+        mediaUploadExecutor.execute {
             val raw = runCatching {
                 appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             }.getOrNull() ?: run {
                 onDone(false)
-                return@thread
+                return@execute
             }
             val bytes = if (uri.toString().endsWith(".png", ignoreCase = true)) {
                 raw
@@ -892,8 +972,9 @@ class MitravaStore(context: Context) {
         } else {
             item.y
         }
+        val itemId = java.util.concurrent.ThreadLocalRandom.current().nextInt(100_000, Int.MAX_VALUE)
         val withId = item.copy(
-            id = nextId++,
+            id = itemId,
             author = userName.ifBlank { "You" },
             x = placedX,
             y = placedY,
@@ -901,20 +982,75 @@ class MitravaStore(context: Context) {
         )
         list.add(withId)
         if (withId.imageUri != null) {
-            uploadEncryptedMediaToR2(withId.imageUri, "rooms/$activeSpaceId/item_${withId.id}.enc") { ok ->
-                if (ok) {
-                    syncBoardStateToPocketBase()
-                    enqueueSync("Uploaded ${withId.type.name} to R2 & PocketBase")
-                } else {
-                    enqueueSync("Queued ${withId.type.name} (R2 background retry)")
-                    R2UploadWorker.enqueue(
-                        context = appContext,
-                        uri = withId.imageUri,
-                        objectKey = "rooms/$activeSpaceId/item_${withId.id}.enc",
-                        spaceId = activeSpaceId,
-                        authToken = pbAuthToken
+            val targetSpaceId = activeSpaceId
+            val objectKey = "rooms/$targetSpaceId/item_${withId.id}.enc"
+            pendingR2Uploads[withId.id] = true
+            val itemJson = org.json.JSONObject().apply {
+                put("id", withId.id)
+                put("type", withId.type.name)
+                put("title", withId.title)
+                put("body", withId.body)
+                put("author", withId.author)
+                put("x", withId.x.toDouble())
+                put("y", withId.y.toDouble())
+                put("scale", withId.scale.toDouble())
+                put("rotation", withId.rotation.toDouble())
+                put("border", withId.border.name)
+                put("filter", withId.filter.name)
+                put("dateKey", withId.dateKey.ifBlank { todayDateKey() })
+                put("r2Key", objectKey)
+            }.toString()
+            mediaUploadExecutor.execute {
+                val localPath = UploadQueueDb.copyUriToPendingFile(appContext, withId.imageUri, objectKey)
+                if (localPath != null) {
+                    val db = UploadQueueDb.getInstance(appContext)
+                    val rowId = db.insertPending(
+                        itemId = withId.id,
+                        spaceId = targetSpaceId,
+                        localPath = localPath,
+                        objectKey = objectKey,
+                        authToken = pbAuthToken,
+                        itemJson = itemJson
                     )
+                    val file = java.io.File(localPath)
+                    val key = MitravaCrypto.deriveKey(targetSpaceId, "mitrava-salt-v1".toByteArray())
+                    MitravaBackend.uploadEncryptedFileToR2(objectKey, file, key) { ok ->
+                        if (ok) {
+                            runCatching { file.delete() }
+                            db.deleteRow(rowId)
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                pendingR2Uploads.remove(withId.id)
+                                syncBoardStateToPocketBase(targetSpaceId)
+                            }
+                            enqueueSync("Uploaded ${withId.type.name} to R2 & PocketBase")
+                        } else {
+                            R2UploadWorker.enqueueQueue(appContext)
+                        }
+                    }
+                } else {
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        pendingR2Uploads.remove(withId.id)
+                        spaceItems[targetSpaceId]?.removeAll { it.id == withId.id }
+                    }
                 }
+            }
+            enqueueSync("Uploading ${withId.type.name} in background")
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                val liveData = androidx.work.WorkManager.getInstance(appContext)
+                    .getWorkInfosForUniqueWorkLiveData("r2_upload_queue")
+                val observer = object : androidx.lifecycle.Observer<List<androidx.work.WorkInfo>> {
+                    override fun onChanged(value: List<androidx.work.WorkInfo>) {
+                        val state = value.firstOrNull()?.state ?: return
+                        if (state.isFinished) {
+                            pendingR2Uploads.clear()
+                            liveData.removeObserver(this)
+                            if (state == androidx.work.WorkInfo.State.SUCCEEDED && activeSpaceId == targetSpaceId) {
+                                r2Status = "Encrypted media uploaded to R2"
+                            }
+                        }
+                    }
+                }
+                liveData.observeForever(observer)
             }
         } else {
             syncBoardStateToPocketBase()
@@ -924,16 +1060,18 @@ class MitravaStore(context: Context) {
     }
 
     fun removeCanvasItem(itemId: Int) {
+        pendingR2Uploads.remove(itemId)
         itemsForActiveSpace().removeAll { it.id == itemId }
         connectionsForActiveSpace().removeAll { it.fromItemId == itemId || it.toItemId == itemId }
         syncBoardStateToPocketBase()
         enqueueSync("Removed item #$itemId")
     }
 
-    private fun syncBoardStateToPocketBase() {
-        if (pbAuthToken.isBlank() || activeSpaceId.isBlank()) return
+    private fun syncBoardStateToPocketBase(spaceId: String = activeSpaceId) {
+        if (pbAuthToken.isBlank() || spaceId.isBlank()) return
         val elements = org.json.JSONObject()
-        itemsForActiveSpace().forEach { item ->
+        val items = spaceItems[spaceId] ?: return
+        items.forEach { item ->
             val obj = org.json.JSONObject().apply {
                 put("id", item.id)
                 put("type", item.type.name)
@@ -946,9 +1084,21 @@ class MitravaStore(context: Context) {
                 put("rotation", item.rotation.toDouble())
                 put("border", item.border.name)
                 put("filter", item.filter.name)
+                if (item.reactions.isNotEmpty()) {
+                    put("reactions", org.json.JSONObject().apply {
+                        item.reactions.forEach { (k, v) -> put(k, v) }
+                    })
+                }
+                if (item.reactionUsers.isNotEmpty()) {
+                    put("reactionUsers", org.json.JSONObject().apply {
+                        item.reactionUsers.forEach { (k, users) ->
+                            put(k, org.json.JSONArray().apply { users.forEach { put(it) } })
+                        }
+                    })
+                }
                 put("dateKey", item.dateKey.ifBlank { todayDateKey() })
-                if (item.imageUri != null) {
-                    put("r2Key", "rooms/$activeSpaceId/item_${item.id}.enc")
+                if (item.imageUri != null && !pendingR2Uploads.containsKey(item.id)) {
+                    put("r2Key", "rooms/$spaceId/item_${item.id}.enc")
                 }
                 if (item.attachedStickers.isNotEmpty()) {
                     val stickersArr = org.json.JSONArray()
@@ -976,7 +1126,7 @@ class MitravaStore(context: Context) {
                 put("connections", org.json.JSONObject())
             })
         }.toString()
-        MitravaBackend.patchPocketBaseRecord("boards", activeSpaceId, payload, pbAuthToken)
+        MitravaBackend.patchPocketBaseRecord("boards", spaceId, payload, pbAuthToken)
     }
 
     fun addReaction(itemId: Int, emoji: String) {
@@ -1029,6 +1179,54 @@ class MitravaStore(context: Context) {
         val idx = list.indexOfFirst { it.id == itemId }
         if (idx >= 0) {
             list[idx] = list[idx].copy(filter = filter)
+            syncBoardStateToPocketBase()
+        }
+    }
+
+    fun updateItemAdjustments(
+        itemId: Int,
+        caption: String,
+        border: PolaroidBorder,
+        filter: PhotoFilter,
+        rotation: Float,
+        imageOffsetX: Float,
+        imageOffsetY: Float
+    ) {
+        val list = itemsForActiveSpace()
+        val idx = list.indexOfFirst { it.id == itemId }
+        if (idx >= 0) {
+            list[idx] = list[idx].copy(
+                title = caption,
+                border = border,
+                filter = filter,
+                rotation = rotation,
+                imageOffsetX = imageOffsetX,
+                imageOffsetY = imageOffsetY
+            )
+            syncBoardStateToPocketBase()
+            enqueueSync("Adjusted item #$itemId")
+        }
+    }
+
+    fun toggleReaction(itemId: Int, emoji: String) {
+        val list = itemsForActiveSpace()
+        val idx = list.indexOfFirst { it.id == itemId }
+        if (idx >= 0) {
+            val item = list[idx]
+            val me = userName.ifBlank { userId.ifBlank { "You" } }
+            val usersMap = item.reactionUsers.toMutableMap()
+            val currentUsers = (usersMap[emoji] ?: emptyList()).toMutableList()
+            if (currentUsers.any { it.equals(me, ignoreCase = true) }) {
+                currentUsers.removeAll { it.equals(me, ignoreCase = true) }
+            } else {
+                currentUsers.add(me)
+            }
+            if (currentUsers.isEmpty()) usersMap.remove(emoji) else usersMap[emoji] = currentUsers
+
+            val countsMap = item.reactions.toMutableMap()
+            if (currentUsers.isEmpty()) countsMap.remove(emoji) else countsMap[emoji] = currentUsers.size
+
+            list[idx] = item.copy(reactions = countsMap, reactionUsers = usersMap)
             syncBoardStateToPocketBase()
         }
     }
@@ -1233,6 +1431,17 @@ class MitravaStore(context: Context) {
         if (removed) {
             syncBlockedToUserRecord()
             enqueueSync("Unblocked user $trimmed")
+        }
+    }
+
+    fun pruneLocalCache(maxAgeDays: Int = 7) {
+        kotlin.concurrent.thread {
+            val cutoff = System.currentTimeMillis() - maxAgeDays * 24L * 60L * 60L * 1000L
+            appContext.filesDir.listFiles()?.forEach { file ->
+                if (file.isFile && file.lastModified() < cutoff) {
+                    runCatching { file.delete() }
+                }
+            }
         }
     }
 

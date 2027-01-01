@@ -76,6 +76,7 @@ data class CanvasItem(
     val doodleStrokes: List<DoodleStroke> = emptyList(),
     val attachedStickers: List<CanvasItem> = emptyList(),
     val reactions: Map<String, Int> = emptyMap(),
+    val reactionUsers: Map<String, List<String>> = emptyMap(),
     val author: String = "You",
     val timestamp: String = "Just now",
     val dateKey: String = ""
