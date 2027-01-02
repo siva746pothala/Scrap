@@ -20,6 +20,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,6 +36,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,6 +45,7 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -64,7 +67,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+
 import androidx.compose.ui.graphics.ColorFilter
+
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asAndroidBitmap
 import kotlin.math.pow
@@ -74,6 +80,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -102,6 +111,7 @@ fun CanvasScreen(
     var zoom by remember { mutableFloatStateOf(1f) }
 
     var showDoodleDialog by remember { mutableStateOf(false) }
+    var innerPhotoEditId by remember { mutableStateOf<Int?>(null) }
     var showStickerDialog by remember { mutableStateOf(false) }
     var showConnectionDialog by remember { mutableStateOf(false) }
     var showTextDialog by remember { mutableStateOf(false) }
@@ -290,6 +300,9 @@ fun CanvasScreen(
     val density = androidx.compose.ui.platform.LocalDensity.current
     val photoWidthPx = with(density) { 210.dp.toPx() }
     val photoHeightPx = with(density) { 260.dp.toPx() }
+    // Real on-screen (unscaled) size of every item, so attach hit-testing covers the
+    // whole polaroid / frame instead of a hard-coded guess.
+    val itemSizes = remember { androidx.compose.runtime.mutableStateMapOf<Int, Pair<Float, Float>>() }
 
     val flyingEmojis = remember { mutableStateListOf<FlyingEmoji>() }
     fun spawnFlyingEmojis(emoji: String) {
@@ -308,16 +321,20 @@ fun CanvasScreen(
     }
 
     val prevReactionCounts = remember(store.activeSpaceId) { mutableStateMapOf<Pair<Int, String>, Int>() }
+    var reactionsInitialized by remember(store.activeSpaceId) { mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(visibleItems.map { it.id to it.reactions }) {
         visibleItems.forEach { item ->
             item.reactions.forEach { (emoji, count) ->
                 val key = item.id to emoji
-                val prev = prevReactionCounts[key]
-                if (prev != null && count > prev) {
+                val prev = prevReactionCounts[key] ?: 0
+                if (reactionsInitialized && count > prev) {
                     spawnFlyingEmojis(emoji)
                 }
                 prevReactionCounts[key] = count
             }
+        }
+        if (visibleItems.isNotEmpty()) {
+            reactionsInitialized = true
         }
     }
 
@@ -364,7 +381,7 @@ fun CanvasScreen(
                             if (event.changes.all { !it.pressed }) {
                                 if (hasDraggedActiveItem) {
                                     activeItemId?.let { releasedId ->
-                                        val photoId = store.findOverlappingPhotoId(releasedId, photoWidthPx, photoHeightPx)
+                                        val photoId = store.findOverlappingPhotoId(releasedId, photoWidthPx, photoHeightPx) { id -> itemSizes[id] }
                                         if (photoId != null) {
                                             pendingAttachPair = releasedId to photoId
                                         }
@@ -380,16 +397,20 @@ fun CanvasScreen(
                     detectTransformGestures { _, pan, zoomChange, rotationChange ->
                         val targetId = activeItemId
                         if (targetId != null) {
-                            if (pan.getDistance() > 2f) {
-                                hasDraggedActiveItem = true
+                            if (innerPhotoEditId == targetId) {
+                                store.updateItemInnerRotation(targetId, rotationChange)
+                            } else {
+                                if (pan.getDistance() > 0.5f) {
+                                    hasDraggedActiveItem = true
+                                }
+                                store.updateItemTransform(
+                                    targetId,
+                                    pan.x / zoom,
+                                    pan.y / zoom,
+                                    zoomChange,
+                                    rotationChange
+                                )
                             }
-                            store.updateItemTransform(
-                                targetId,
-                                pan.x / zoom,
-                                pan.y / zoom,
-                                zoomChange,
-                                rotationChange
-                            )
                         } else {
                             panX += pan.x
                             panY += pan.y
@@ -402,12 +423,13 @@ fun CanvasScreen(
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer(
-                        translationX = panX,
-                        translationY = panY,
-                        scaleX = zoom,
+                    // Lambda form: pan/zoom only update the layer, without recomposing the screen.
+                    .graphicsLayer {
+                        translationX = panX
+                        translationY = panY
+                        scaleX = zoom
                         scaleY = zoom
-                    )
+                    }
             ) {
                 connections.forEach { conn ->
                     val from = items.firstOrNull { it.id == conn.fromItemId }
@@ -433,18 +455,33 @@ fun CanvasScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer(
-                        translationX = panX,
-                        translationY = panY,
-                        scaleX = zoom,
+                    .graphicsLayer {
+                        translationX = panX
+                        translationY = panY
+                        scaleX = zoom
                         scaleY = zoom
-                    )
+                    }
             ) {
-                visibleItems.sortedBy { it.type != CanvasItemType.POLAROID }.forEach { item ->
+                visibleItems.reversed().sortedBy { it.type != CanvasItemType.POLAROID }.forEach { item ->
                     CanvasItemView(
+                        isInnerPhotoEditing = innerPhotoEditId == item.id,
+                        onToggleInnerPhotoEdit = {
+                            innerPhotoEditId = if (innerPhotoEditId == item.id) null else item.id
+                        },
                         item = item,
                         isUploading = store.pendingR2Uploads.containsKey(item.id),
-                        onTouchStart = { activeItemId = item.id },
+                        onTouchStart = {
+                            activeItemId = item.id
+                            // Touching another element ends inner-photo rotation mode so
+                            // stickers/text/doodles can be moved & attached normally.
+                            if (innerPhotoEditId != null && innerPhotoEditId != item.id) {
+                                innerPhotoEditId = null
+                            }
+                        },
+                        onSizeMeasured = { w, h ->
+                            itemSizes[item.id] = w to h
+                            store.itemHeights[item.id] = h
+                        },
                         onTransform = { dx, dy, s, r ->
                             store.updateItemTransform(item.id, dx, dy, s, r)
                         },
@@ -470,6 +507,45 @@ fun CanvasScreen(
                 }
             }
 
+            if (innerPhotoEditId != null) {
+                var barOffsetX by remember { mutableStateOf(0f) }
+                var barOffsetY by remember { mutableStateOf(0f) }
+                androidx.compose.material3.Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 96.dp)
+                        .offset { IntOffset(barOffsetX.roundToInt(), barOffsetY.roundToInt()) }
+                        .pointerInput(Unit) {
+                            detectDragGestures { change, dragAmount ->
+                                change.consume()
+                                barOffsetX += dragAmount.x
+                                barOffsetY += dragAmount.y
+                            }
+                        },
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shadowElevation = 6.dp
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Inner Photo Mode: Two-finger rotate",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        TextButton(
+                            onClick = { innerPhotoEditId = null },
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Text("Done")
+                        }
+                    }
+                }
+            }
+
             if (flyingEmojis.isNotEmpty() && canvasHeight > 0f && canvasWidth > 0f) {
                 Box(modifier = Modifier.fillMaxSize()) {
                     flyingEmojis.forEach { fe ->
@@ -490,11 +566,17 @@ fun CanvasScreen(
                             val startY = canvasHeight * 0.92f
                             val yPx = startY - (p * canvasHeight * 0.88f)
                             val xPx = (fe.xFraction * canvasWidth) + (fe.driftX * kotlin.math.sin(p * Math.PI.toFloat() * 2f))
-                            val alpha = if (p < 0.15f) p / 0.15f else if (p > 0.75f) (1f - p) / 0.25f else 1f
+                            val alpha = if (p  < 0.15f) p / 0.15f else if (p > 0.75f) (1f - p) / 0.25f else 1f
                             val scale = 0.8f + (0.5f * kotlin.math.sin(p * Math.PI.toFloat()))
+                            val sizeSp = when ((fe.id % 4L).toInt()) {
+                                0 -> 24.sp
+                                1 -> 32.sp
+                                2 -> 40.sp
+                                else -> 46.sp
+                            }
                             Text(
                                 text = fe.emoji,
-                                fontSize = 30.sp,
+                                fontSize = sizeSp,
                                 modifier = Modifier
                                     .offset { IntOffset(xPx.roundToInt(), yPx.roundToInt()) }
                                     .graphicsLayer(alpha = alpha.coerceIn(0f, 1f), scaleX = scale, scaleY = scale)
@@ -558,15 +640,7 @@ fun CanvasScreen(
                         val avatarUri = store.avatarUriForMember(memberId)
                         val displayName = store.displayNameForMember(memberId)
                         val avatarColor = space.members.firstOrNull { it.name == memberId }?.avatarColor ?: Color(0xFF6366F1)
-                        val avatarBitmap = remember(avatarUri) {
-                            avatarUri?.let {
-                                runCatching {
-                                    context.contentResolver.openInputStream(it)?.use { stream ->
-                                        android.graphics.BitmapFactory.decodeStream(stream)?.asImageBitmap()
-                                    }
-                                }.getOrNull()
-                            }
-                        }
+                        val avatarBitmap = rememberDisplayBitmap(context, avatarUri)
                         Box(
                             modifier = Modifier
                                 .size(36.dp)
@@ -685,15 +759,7 @@ fun CanvasScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 val avatarUri = store.avatarUriForMember(member.name)
-                                val memberBitmap = remember(avatarUri) {
-                                    avatarUri?.let {
-                                        runCatching {
-                                            context.contentResolver.openInputStream(it)?.use { stream ->
-                                                android.graphics.BitmapFactory.decodeStream(stream)?.asImageBitmap()
-                                            }
-                                        }.getOrNull()
-                                    }
-                                }
+                                val memberBitmap = rememberDisplayBitmap(context, avatarUri)
                                 Box(
                                     modifier = Modifier
                                         .size(32.dp)
@@ -828,7 +894,11 @@ fun CanvasScreen(
             text = { Text("Attach and lock this element onto this photo?") },
             confirmButton = {
                 Button(onClick = {
-                    store.attachItemToPhoto(itemId, photoId)
+                    store.attachItemToPhoto(
+                        itemId, photoId,
+                        photoSize = itemSizes[photoId] ?: (photoWidthPx to photoHeightPx),
+                        itemSize = itemSizes[itemId] ?: (0f to 0f)
+                    )
                     pendingAttachPair = null
                 }) { Text("Attach") }
             },
@@ -845,7 +915,11 @@ fun CanvasScreen(
             text = { Text("Unlock & detach this element from this photo?") },
             confirmButton = {
                 Button(onClick = {
-                    store.detachStickerFromPhoto(photoId, stickerId)
+                    store.detachStickerFromPhoto(
+                        photoId, stickerId,
+                        photoSize = itemSizes[photoId] ?: (photoWidthPx to photoHeightPx),
+                        itemSize = itemSizes[stickerId] ?: (0f to 0f)
+                    )
                     pendingDetachPair = null
                 }) { Text("Detach") }
             },
@@ -907,21 +981,217 @@ fun CanvasScreen(
 
     if (showTextDialog) {
         var text by remember { mutableStateOf("") }
+        var selectedColorHex by remember { mutableStateOf("#FFFFFF") }
+        var customMixMode by remember { mutableStateOf(false) }
+        var charByCharMix by remember { mutableStateOf(false) }
+        var is3dEnabled by remember { mutableStateOf(false) }
+        var mixColor1 by remember { mutableStateOf("#FF512F") }
+        var mixColor2 by remember { mutableStateOf("#22D3EE") }
+        var selectedSizeSp by remember { mutableStateOf(22) }
+        var selectedStyle by remember { mutableStateOf("NORMAL") }
+        val swatchColors = listOf(
+            "White" to "#FFFFFF",
+            "Black" to "#111827",
+            "Cyan" to "#22D3EE",
+            "Rose" to "#F43F5E",
+            "Amber" to "#FBBF24",
+            "Emerald" to "#34D399",
+            "Violet" to "#A78BFA",
+            "Orange" to "#FB923C",
+            "Pink" to "#F472B6"
+        )
+        val colorOptions = swatchColors + listOf(
+            "Sunset" to "#FF512F,#DD2476",
+            "Ocean" to "#2193B0,#6DD5ED",
+            "Neon" to "#00F260,#0575E6",
+            "Gold" to "#F7971E,#FFD200"
+        )
         AlertDialog(
             onDismissRequest = { showTextDialog = false },
             title = { Text("Add Text Sticker") },
             text = {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    label = { Text("\u25CF") },
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        label = { Text("Enter text...") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("\u2764\uFE0F", "\uD83D\uDE02", "\uD83D\uDD25", "\uD83D\uDE0D", "\u2728", "\uD83C\uDF89", "\uD83C\uDF1F", "\uD83C\uDF82", "\uD83D\uDC4D").forEach { em ->
+                            FilterChip(
+                                selected = false,
+                                onClick = { text += em },
+                                label = { Text(em) }
+                            )
+                        }
+                    }
+                    val previewColors = selectedColorHex.split(",").mapNotNull { hex ->
+                        runCatching { Color(android.graphics.Color.parseColor(hex.trim())) }.getOrNull()
+                    }
+                    val previewText = text.ifBlank { "Live Preview" }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF111827), RoundedCornerShape(8.dp))
+                            .padding(12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val previewStyle = androidx.compose.ui.text.TextStyle(
+                            fontSize = selectedSizeSp.sp,
+                            fontWeight = if (selectedStyle == "BOLD") androidx.compose.ui.text.font.FontWeight.Bold else androidx.compose.ui.text.font.FontWeight.Normal,
+                            fontStyle = if (selectedStyle == "ITALIC") FontStyle.Italic else FontStyle.Normal,
+                            fontFamily = when (selectedStyle) {
+                                "MONO" -> androidx.compose.ui.text.font.FontFamily.Monospace
+                                "SERIF" -> androidx.compose.ui.text.font.FontFamily.Serif
+                                else -> androidx.compose.ui.text.font.FontFamily.Default
+                            },
+                            brush = if (!charByCharMix && previewColors.size >= 2) androidx.compose.ui.graphics.Brush.linearGradient(previewColors) else null
+                        )
+                        val previewModifier = if (is3dEnabled) {
+                            Modifier.graphicsLayer(rotationX = 12f, rotationY = -10f, cameraDistance = 12f * density.density)
+                        } else Modifier
+                        if (charByCharMix && previewColors.size >= 2) {
+                            Text(
+                                text = androidx.compose.ui.text.buildAnnotatedString {
+                                    val bi = java.text.BreakIterator.getCharacterInstance().apply { setText(previewText) }
+                                    var start = bi.first()
+                                    var end = bi.next()
+                                    var idx = 0
+                                    while (end != java.text.BreakIterator.DONE) {
+                                        pushStyle(androidx.compose.ui.text.SpanStyle(color = previewColors[idx % previewColors.size]))
+                                        append(previewText.substring(start, end))
+                                        pop()
+                                        idx++
+                                        start = end
+                                        end = bi.next()
+                                    }
+                                },
+                                style = previewStyle,
+                                modifier = previewModifier
+                            )
+                        } else {
+                            Text(
+                                text = previewText,
+                                color = if (previewColors.size == 1) previewColors.first() else Color.Unspecified,
+                                style = previewStyle,
+                                modifier = previewModifier
+                            )
+                        }
+                    }
+                    Text("Color / Mix", style = MaterialTheme.typography.labelSmall)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        colorOptions.forEach { (label, hex) ->
+                            FilterChip(
+                                selected = !customMixMode && selectedColorHex == hex,
+                                onClick = {
+                                    customMixMode = false
+                                    selectedColorHex = hex
+                                },
+                                label = { Text(label) }
+                            )
+                        }
+                        FilterChip(
+                            selected = customMixMode,
+                            onClick = {
+                                customMixMode = true
+                                selectedColorHex = "$mixColor1,$mixColor2"
+                            },
+                            label = { Text("Custom Mix") }
+                        )
+                    }
+                    if (customMixMode) {
+                        Text("Mix Color 1", style = MaterialTheme.typography.labelSmall)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            swatchColors.forEach { (_, hex) ->
+                                val c = Color(android.graphics.Color.parseColor(hex))
+                                FilterChip(
+                                    selected = mixColor1 == hex,
+                                    onClick = {
+                                        mixColor1 = hex
+                                        selectedColorHex = "$mixColor1,$mixColor2"
+                                    },
+                                    label = { Text("\u25CF", color = c) }
+                                )
+                            }
+                        }
+                        Text("Mix Color 2", style = MaterialTheme.typography.labelSmall)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            swatchColors.forEach { (_, hex) ->
+                                val c = Color(android.graphics.Color.parseColor(hex))
+                                FilterChip(
+                                    selected = mixColor2 == hex,
+                                    onClick = {
+                                        mixColor2 = hex
+                                        selectedColorHex = "$mixColor1,$mixColor2"
+                                    },
+                                    label = { Text("\u25CF", color = c) }
+                                )
+                            }
+                        }
+                    }
+                    Text("Size", style = MaterialTheme.typography.labelSmall)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("S" to 16, "M" to 22, "L" to 28, "XL" to 36).forEach { (label, sp) ->
+                            FilterChip(
+                                selected = selectedSizeSp == sp,
+                                onClick = { selectedSizeSp = sp },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    Text("Style", style = MaterialTheme.typography.labelSmall)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("NORMAL" to "Normal", "BOLD" to "Bold", "ITALIC" to "Italic", "MONO" to "Mono", "SERIF" to "Serif").forEach { (key, label) ->
+                            FilterChip(
+                                selected = selectedStyle == key,
+                                onClick = { selectedStyle = key },
+                                label = { Text(label) }
+                            )
+                        }
+                        FilterChip(
+                            selected = charByCharMix,
+                            onClick = { charByCharMix = !charByCharMix },
+                            label = { Text("Char Mix") }
+                        )
+                        FilterChip(
+                            selected = is3dEnabled,
+                            onClick = { is3dEnabled = !is3dEnabled },
+                            label = { Text("3D") }
+                        )
+                    }
+                }
             },
             confirmButton = {
                 Button(onClick = {
                     if (text.isNotBlank()) {
-                        store.addCanvasItem(CanvasItem(0, CanvasItemType.TEXT_STICKER, text.trim()))
+                        val mixTag = if (charByCharMix) "CHAR" else "GRAD"
+                        val d3Tag = if (is3dEnabled) "1" else "0"
+                        val meta = "color:$selectedColorHex|size:$selectedSizeSp|style:$selectedStyle|mix:$mixTag|3d:$d3Tag"
+                        store.addCanvasItem(CanvasItem(0, CanvasItemType.TEXT_STICKER, text.trim(), body = meta))
                     }
                     showTextDialog = false
                 }) { Text("Add") }
@@ -938,7 +1208,9 @@ fun CanvasScreen(
             "\uD83D\uDCF8", "\uD83C\uDFA5", "\uD83C\uDFB5", "\uD83C\uDFB6", "\uD83C\uDFA8", "\u2708\uFE0F", "\uD83D\uDE97", "\uD83C\uDFD6\uFE0F", "\uD83C\uDFDC\uFE0F", "\uD83C\uDFD5\uFE0F",
             "\uD83C\uDF19", "\u2600\uFE0F", "\uD83C\uDF08", "\uD83C\uDF38", "\uD83C\uDF3B", "\uD83C\uDF39", "\uD83C\uDF40", "\uD83E\uDD8B", "\uD83D\uDC3E", "\uD83C\uDF0A",
             "\u2615", "\uD83C\uDF55", "\uD83C\uDF54", "\uD83C\uDF70", "\uD83C\uDF66", "\uD83C\uDF69", "\uD83C\uDF53", "\uD83E\uDD42", "\uD83C\uDF7F", "\uD83C\uDF6B",
-            "\uD83D\uDC4D", "\uD83D\uDC4F", "\uD83D\uDE4C", "\uD83E\uDEF6", "\uD83E\uDD1D", "\u270C\uFE0F", "\uD83E\uDD1E", "\uD83D\uDE4F", "\uD83D\uDCAA", "\uD83D\uDC40"
+            "\uD83D\uDC4D", "\uD83D\uDC4F", "\uD83D\uDE4C", "\uD83E\uDEF6", "\uD83E\uDD1D", "\u270C\uFE0F", "\uD83E\uDD1E", "\uD83D\uDE4F", "\uD83D\uDCAA", "\uD83D\uDC40",
+            "\uD83C\uDF20", "\uD83E\uDE90", "\uD83C\uDF0D", "\uD83C\uDF0E", "\uD83C\uDF0F", "\uD83C\uDF15", "\uD83C\uDFC1", "\uD83D\uDEA9", "\uD83C\uDFF3\uFE0F\u200D\uD83C\uDF08", "\uD83C\uDDEE\uD83C\uDDF3",
+            "\uD83C\uDDFA\uD83C\uDDF8", "\uD83C\uDF82", "\uD83E\uDDC1", "\uD83E\uDD67", "\uD83C\uDF70"
         )
         AlertDialog(
             onDismissRequest = { showStickerDialog = false },
@@ -1002,6 +1274,8 @@ fun CanvasScreen(
 private fun CanvasItemView(
     item: CanvasItem,
     isUploading: Boolean = false,
+    isInnerPhotoEditing: Boolean = false,
+    onToggleInnerPhotoEdit: () -> Unit = {},
     onTouchStart: () -> Unit,
     onTransform: (dx: Float, dy: Float, scale: Float, rotation: Float) -> Unit,
     onDetachSticker: (stickerId: Int) -> Unit = {},
@@ -1013,46 +1287,12 @@ private fun CanvasItemView(
     onReport: () -> Unit,
     onBlockUser: () -> Unit = {},
     onEditCaption: (String) -> Unit = {},
-    onAdjustPhoto: () -> Unit = {}
+    onAdjustPhoto: () -> Unit = {},
+    onSizeMeasured: (Float, Float) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
-    val bitmap: ImageBitmap? = remember(item.imageUri) {
-        item.imageUri?.let { uri ->
-            runCatching {
-                val raw = context.contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it)
-                } ?: return@let null
-                val orientation = context.contentResolver.openInputStream(uri)?.use {
-                    ExifInterface(it).getAttributeInt(
-                        ExifInterface.TAG_ORIENTATION,
-                        ExifInterface.ORIENTATION_NORMAL
-                    )
-                } ?: ExifInterface.ORIENTATION_NORMAL
-                val matrix = Matrix()
-                when (orientation) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-                    ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-                    ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
-                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
-                    ExifInterface.ORIENTATION_TRANSPOSE -> {
-                        matrix.postRotate(90f)
-                        matrix.postScale(-1f, 1f)
-                    }
-                    ExifInterface.ORIENTATION_TRANSVERSE -> {
-                        matrix.postRotate(270f)
-                        matrix.postScale(-1f, 1f)
-                    }
-                }
-                val fixed = if (!matrix.isIdentity) {
-                    Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
-                } else {
-                    raw
-                }
-                fixed.asImageBitmap()
-            }.getOrNull()
-        }
-    }
+    val captureLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
+    val bitmap: ImageBitmap? = rememberDisplayBitmap(context, item.imageUri)
 
     var showLongPressMenu by remember { mutableStateOf(false) }
     var showCaptionDialog by remember { mutableStateOf(false) }
@@ -1093,7 +1333,24 @@ private fun CanvasItemView(
                     }
                 }
             }
-            .width(210.dp)
+            .onSizeChanged { onSizeMeasured(it.width.toFloat(), it.height.toFloat()) }
+            .then(
+                androidx.compose.ui.Modifier.drawWithContent {
+                    // Record the full card (frame + photo + caption + attached stickers)
+                    // so "Save to Gallery" exports exactly what is on screen.
+                    captureLayer.record { this@drawWithContent.drawContent() }
+                    drawLayer(captureLayer)
+                }
+            )
+            // Stickers must hug their content: attach hit-testing uses the center of this box.
+            .then(
+                when (item.type) {
+                    CanvasItemType.EMOJI_STICKER,
+                    CanvasItemType.TEXT_STICKER,
+                    CanvasItemType.DOODLE -> Modifier.widthIn(max = 210.dp)
+                    else -> Modifier.width(210.dp)
+                }
+            )
     ) {
         var menuCategory by remember { mutableStateOf<String?>(null) }
         if (isUploading) {
@@ -1164,28 +1421,17 @@ private fun CanvasItemView(
                                 onAdjustPhoto()
                             }
                         )
-                        val saveCtx = androidx.compose.ui.platform.LocalContext.current
+                         val saveCtx = androidx.compose.ui.platform.LocalContext.current
                         androidx.compose.material3.DropdownMenuItem(
                             text = { Text("Save to Gallery") },
                             onClick = {
                                 showLongPressMenu = false
                                 menuCategory = null
-                                val uriToSave = item.imageUri
-                                if (uriToSave != null) {
-                                    kotlin.concurrent.thread {
-                                        runCatching {
-                                            val bytes = saveCtx.contentResolver.openInputStream(uriToSave)?.use { it.readBytes() } ?: return@runCatching
-                                            val values = android.content.ContentValues().apply {
-                                                put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, "mitrava_${item.id}_${System.currentTimeMillis()}.jpg")
-                                                put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                                                    put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "${android.os.Environment.DIRECTORY_PICTURES}/Mitrava")
-                                                }
-                                            }
-                                            val outUri = saveCtx.contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@runCatching
-                                            saveCtx.contentResolver.openOutputStream(outUri)?.use { it.write(bytes) }
-                                        }
-                                    }
+                                lpScope.launch {
+                                    val snapshot = runCatching {
+                                        captureLayer.toImageBitmap().asAndroidBitmap()
+                                    }.getOrNull()
+                                    savePolaroidCardToGallery(saveCtx, item, snapshot)
                                 }
                             }
                         )
@@ -1228,6 +1474,16 @@ private fun CanvasItemView(
                             onTransform(0f, 0f, 1f, 90f)
                         }
                     )
+                    if (item.type == CanvasItemType.POLAROID) {
+                        androidx.compose.material3.DropdownMenuItem(
+                            text = { Text(if (isInnerPhotoEditing) "Done Inner Photo" else "Rotate Inner Photo") },
+                            onClick = {
+                                showLongPressMenu = false
+                                menuCategory = null
+                                onToggleInnerPhotoEdit()
+                            }
+                        )
+                    }
                     androidx.compose.material3.DropdownMenuItem(
                         text = { Text("Report") },
                         onClick = {
@@ -1255,6 +1511,10 @@ private fun CanvasItemView(
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.size(160.dp)
                 )
+            } else if (item.isImageSticker) {
+                Box(modifier = Modifier.size(160.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
             } else {
                 Text(item.title, style = MaterialTheme.typography.displayLarge)
             }
@@ -1262,27 +1522,70 @@ private fun CanvasItemView(
         }
         if (item.type == CanvasItemType.DOODLE) {
             Canvas(modifier = Modifier.size(180.dp, 120.dp)) {
-                item.doodleStrokes.forEach { stroke ->
-                    if (stroke.points.size > 1) {
-                        val path = Path().apply {
-                            moveTo(stroke.points.first().x, stroke.points.first().y)
-                            stroke.points.drop(1).forEach { lineTo(it.x, it.y) }
-                        }
-                        drawPath(path, stroke.color, style = Stroke(stroke.strokeWidth))
-                    }
-                }
+                drawDoodleStrokes(item.doodleStrokes)
             }
             return@Box
         }
 
         if (item.type == CanvasItemType.TEXT_STICKER) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (item.title.isNotBlank()) {
-                    Text(item.title, color = Color.White, style = MaterialTheme.typography.titleMedium)
+            val metaParts = item.body.split("|").associate { part ->
+                val idx = part.indexOf(':')
+                if (idx > 0) part.substring(0, idx) to part.substring(idx + 1) else "" to ""
+            }
+            val colorSpec = metaParts["color"].orEmpty()
+            val sizeSp = metaParts["size"]?.toIntOrNull() ?: 22
+            val styleKey = metaParts["style"].orEmpty()
+            val isCharMix = metaParts["mix"] == "CHAR"
+            val is3d = metaParts["3d"] == "1"
+            val parsedColors = colorSpec.split(",").mapNotNull { hex ->
+                runCatching { Color(android.graphics.Color.parseColor(hex.trim())) }.getOrNull()
+            }
+            val textStyle = androidx.compose.ui.text.TextStyle(
+                fontSize = sizeSp.sp,
+                fontWeight = if (styleKey == "BOLD") androidx.compose.ui.text.font.FontWeight.Bold else androidx.compose.ui.text.font.FontWeight.Normal,
+                fontStyle = if (styleKey == "ITALIC") FontStyle.Italic else FontStyle.Normal,
+                fontFamily = when (styleKey) {
+                    "MONO" -> androidx.compose.ui.text.font.FontFamily.Monospace
+                    "SERIF" -> androidx.compose.ui.text.font.FontFamily.Serif
+                    else -> androidx.compose.ui.text.font.FontFamily.Default
+                },
+                brush = if (!isCharMix && parsedColors.size >= 2) androidx.compose.ui.graphics.Brush.linearGradient(parsedColors) else null
+            )
+            val solidColor = if (parsedColors.size == 1) parsedColors.first() else Color.White
+            val textModifier = if (is3d) {
+                Modifier.graphicsLayer(rotationX = 12f, rotationY = -10f, cameraDistance = 24f)
+            } else Modifier
+            if (item.title.isNotBlank()) {
+                if (isCharMix && parsedColors.size >= 2) {
+                    Text(
+                        text = androidx.compose.ui.text.buildAnnotatedString {
+                            val bi = java.text.BreakIterator.getCharacterInstance().apply { setText(item.title) }
+                            var start = bi.first()
+                            var end = bi.next()
+                            var idx = 0
+                            while (end != java.text.BreakIterator.DONE) {
+                                pushStyle(androidx.compose.ui.text.SpanStyle(color = parsedColors[idx % parsedColors.size]))
+                                append(item.title.substring(start, end))
+                                pop()
+                                idx++
+                                start = end
+                                end = bi.next()
+                            }
+                        },
+                        style = textStyle,
+                        modifier = textModifier
+                    )
+                } else {
+                    Text(
+                        text = item.title,
+                        color = if (parsedColors.size >= 2) Color.Unspecified else solidColor,
+                        style = textStyle,
+                        modifier = textModifier
+                    )
                 }
-                if (item.body.isNotBlank()) {
-                    Text(item.body, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodyMedium)
-                }
+            }
+            if (item.body.isNotBlank() && !item.body.startsWith("color:")) {
+                Text(item.body, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodyMedium)
             }
             return@Box
         }
@@ -1315,12 +1618,14 @@ private fun CanvasItemView(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .aspectRatio(1f)
+                                    .graphicsLayer(rotationZ = item.innerRotation)
                             )
                         } else {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .aspectRatio(1f)
+                                    .graphicsLayer(rotationZ = item.innerRotation)
                                     .background(Color(0xFFE5E7EB)),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -1373,15 +1678,7 @@ private fun CanvasItemView(
                     }
                     CanvasItemType.DOODLE -> {
                         Canvas(modifier = Modifier.fillMaxWidth().height(90.dp)) {
-                            item.doodleStrokes.forEach { stroke ->
-                                if (stroke.points.size > 1) {
-                                    val path = Path().apply {
-                                        moveTo(stroke.points.first().x, stroke.points.first().y)
-                                        stroke.points.drop(1).forEach { lineTo(it.x, it.y) }
-                                    }
-                                    drawPath(path, stroke.color, style = Stroke(stroke.strokeWidth))
-                                }
-                            }
+                            drawDoodleStrokes(item.doodleStrokes)
                         }
                     }
                     CanvasItemType.AUDIO_NOTE -> {
@@ -1479,21 +1776,63 @@ private fun CanvasItemView(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(item.title, color = fgColor, style = MaterialTheme.typography.titleSmall)
-                            Row {
-                                TextButton(onClick = { isMinimized = !isMinimized }) {
-                                    Text(if (isMinimized) "Expand" else "Min")
-                                }
-                                TextButton(onClick = { isFullscreen = true }) {
-                                    Text("\u26F6")
-                                }
+                            Text(
+                                item.title,
+                                color = fgColor,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                modifier = Modifier.weight(1f)
+                            )
+                            val compactPad = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                            val compactMod = Modifier.height(28.dp).defaultMinSize(minWidth = 1.dp, minHeight = 1.dp)
+                            if (!isMinimized && item.imageUri != null) {
+                                TextButton(
+                                    onClick = {
+                                        if (isPlaying) {
+                                            runCatching { videoPlayer.pause() }
+                                            isPlaying = false
+                                        } else {
+                                            runCatching { videoPlayer.start() }
+                                            isPlaying = true
+                                        }
+                                    },
+                                    contentPadding = compactPad,
+                                    modifier = compactMod
+                                ) { Text(if (isPlaying) "\u23F8" else "\u25B6") }
+                            }
+                            TextButton(onClick = { isMinimized = !isMinimized }, contentPadding = compactPad, modifier = compactMod) {
+                                Text(if (isMinimized) "Expand" else "Min", style = MaterialTheme.typography.labelSmall)
+                            }
+                            TextButton(onClick = { isFullscreen = true }, contentPadding = compactPad, modifier = compactMod) {
+                                Text("\u26F6")
                             }
                         }
                         if (!isMinimized && item.imageUri != null) {
+                            val localCtx = androidx.compose.ui.platform.LocalContext.current
+                            val (videoAspectRatio, videoRotation) = remember(item.imageUri) {
+                                var ratio = 1f
+                                var rot = 0f
+                                val retriever = android.media.MediaMetadataRetriever()
+                                runCatching {
+                                    retriever.setDataSource(localCtx, item.imageUri)
+                                    val vw = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                                    val vh = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                                    rot = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toFloatOrNull() ?: 0f
+                                    if (vw > 0 && vh > 0) {
+                                        val isRotated = rot == 90f || rot == 270f
+                                        val dispW = if (isRotated) vh.toFloat() else vw.toFloat()
+                                        val dispH = if (isRotated) vw.toFloat() else vh.toFloat()
+                                        ratio = (dispW / dispH).coerceIn(0.4f, 2.5f)
+                                    }
+                                }
+                                runCatching { retriever.release() }
+                                ratio to rot
+                            }
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .aspectRatio(1f)
+                                    .aspectRatio(videoAspectRatio)
+                                    .graphicsLayer(rotationZ = item.rotation)
                                     .background(Color.Black)
                                     .clip(androidx.compose.ui.graphics.RectangleShape),
                                 contentAlignment = Alignment.Center
@@ -1509,13 +1848,15 @@ private fun CanvasItemView(
                                                         videoPlayer.setSurface(android.view.Surface(st))
                                                         videoPlayer.setOnVideoSizeChangedListener { _, vw, vh ->
                                                             if (vw > 0 && vh > 0 && w > 0 && h > 0) {
-                                                                val scaleX = w.toFloat() / vw.toFloat()
-                                                                val scaleY = h.toFloat() / vh.toFloat()
-                                                                val maxScale = maxOf(scaleX, scaleY)
-                                                                val sx = (maxScale * vw) / w
-                                                                val sy = (maxScale * vh) / h
                                                                 val m = android.graphics.Matrix()
-                                                                m.setScale(sx, sy, w / 2f, h / 2f)
+                                                                if (videoRotation == 90f || videoRotation == 270f) {
+                                                                    m.setScale(h.toFloat() / w.toFloat(), w.toFloat() / h.toFloat(), w / 2f, h / 2f)
+                                                                    m.postRotate(videoRotation, w / 2f, h / 2f)
+                                                                } else {
+                                                                    val scale = minOf(w.toFloat() / vw.toFloat(), h.toFloat() / vh.toFloat())
+                                                                    m.setScale((scale * vw) / w, (scale * vh) / h, w / 2f, h / 2f)
+                                                                    if (videoRotation != 0f) m.postRotate(videoRotation, w / 2f, h / 2f)
+                                                                }
                                                                 setTransform(m)
                                                             }
                                                         }
@@ -1531,20 +1872,6 @@ private fun CanvasItemView(
                                     },
                                     modifier = Modifier.fillMaxSize()
                                 )
-                            }
-                            Button(
-                                onClick = {
-                                    if (isPlaying) {
-                                        runCatching { videoPlayer.pause() }
-                                        isPlaying = false
-                                    } else {
-                                        runCatching { videoPlayer.start() }
-                                        isPlaying = true
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(if (isPlaying) "\u23F8 Pause" else "\u25B6 Play Video")
                             }
                         }
                         if (isFullscreen && item.imageUri != null) {
@@ -1592,23 +1919,7 @@ private fun CanvasItemView(
                             onClick = {
                                 showLongPressMenu = false
                                 menuCategory = null
-                                val uriToSave = item.imageUri
-                                if (uriToSave != null) {
-                                    kotlin.concurrent.thread {
-                                        runCatching {
-                                            val bytes = saveCtx.contentResolver.openInputStream(uriToSave)?.use { it.readBytes() } ?: return@runCatching
-                                            val values = android.content.ContentValues().apply {
-                                                put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, "mitrava_${item.id}_${System.currentTimeMillis()}.jpg")
-                                                put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                                                    put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "${android.os.Environment.DIRECTORY_PICTURES}/Mitrava")
-                                                }
-                                            }
-                                            val outUri = saveCtx.contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@runCatching
-                                            saveCtx.contentResolver.openOutputStream(outUri)?.use { it.write(bytes) }
-                                        }
-                                    }
-                                }
+                                savePolaroidCardToGallery(saveCtx, item)
                             }
                         )
                     }
@@ -1680,30 +1991,117 @@ private fun CanvasItemView(
                     .clickable { onDetachSticker(sticker.id) }
             ) {
                 when (sticker.type) {
-                    CanvasItemType.EMOJI_STICKER -> {
-                        Text(sticker.title, style = MaterialTheme.typography.displayLarge)
-                    }
-                    CanvasItemType.DOODLE -> {
-                        Canvas(modifier = Modifier.size(180.dp, 120.dp)) {
-                            sticker.doodleStrokes.forEach { stroke ->
-                                if (stroke.points.size > 1) {
-                                    val path = Path().apply {
-                                        moveTo(stroke.points.first().x, stroke.points.first().y)
-                                        stroke.points.drop(1).forEach { lineTo(it.x, it.y) }
-                                    }
-                                    drawPath(path, stroke.color, style = Stroke(stroke.strokeWidth))
-                                }
+                    CanvasItemType.POLAROID -> {
+                        val photoBmp = rememberDisplayBitmap(context, sticker.imageUri)
+                        Column(
+                            modifier = Modifier
+                                .width(210.dp)
+                                .background(sticker.border.color)
+                                .padding(10.dp)
+                        ) {
+                            if (photoBmp != null) {
+                                Image(
+                                    bitmap = photoBmp,
+                                    contentDescription = sticker.title,
+                                    contentScale = ContentScale.Crop,
+                                    colorFilter = photoColorFilter(sticker.filter),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(1f)
+                                        .graphicsLayer(rotationZ = sticker.innerRotation)
+                                )
+                            }
+                            if (sticker.title.isNotBlank()) {
+                                Text(
+                                    sticker.title,
+                                    color = sticker.border.textColor,
+                                    fontStyle = FontStyle.Italic,
+                                    modifier = Modifier.padding(top = 8.dp)
+                                )
                             }
                         }
                     }
+                    CanvasItemType.EMOJI_STICKER -> {
+                        val stickerBitmap = rememberDisplayBitmap(context, sticker.imageUri)
+                        if (stickerBitmap != null) {
+                            Image(
+                                bitmap = stickerBitmap,
+                                contentDescription = sticker.title,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.size(160.dp)
+                            )
+                        } else if (sticker.isImageSticker) {
+                            Box(modifier = Modifier.size(160.dp), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator()
+                            }
+                        } else {
+                            Text(sticker.title, style = MaterialTheme.typography.displayLarge)
+                        }
+                    }
+                    CanvasItemType.DOODLE -> {
+                        Canvas(modifier = Modifier.size(180.dp, 120.dp)) {
+                            drawDoodleStrokes(sticker.doodleStrokes)
+                        }
+                    }
                     CanvasItemType.TEXT_STICKER -> {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            if (sticker.title.isNotBlank()) {
-                                Text(sticker.title, color = Color.White, style = MaterialTheme.typography.titleMedium)
+                        val metaParts = sticker.body.split("|").associate { part ->
+                            val idx = part.indexOf(':')
+                            if (idx > 0) part.substring(0, idx) to part.substring(idx + 1) else "" to ""
+                        }
+                        val colorSpec = metaParts["color"].orEmpty()
+                        val sizeSp = metaParts["size"]?.toIntOrNull() ?: 22
+                        val styleKey = metaParts["style"].orEmpty()
+                        val isCharMix = metaParts["mix"] == "CHAR"
+                        val is3d = metaParts["3d"] == "1"
+                        val parsedColors = colorSpec.split(",").mapNotNull { hex ->
+                            runCatching { Color(android.graphics.Color.parseColor(hex.trim())) }.getOrNull()
+                        }
+                        val textStyle = androidx.compose.ui.text.TextStyle(
+                            fontSize = sizeSp.sp,
+                            fontWeight = if (styleKey == "BOLD") androidx.compose.ui.text.font.FontWeight.Bold else androidx.compose.ui.text.font.FontWeight.Normal,
+                            fontStyle = if (styleKey == "ITALIC") FontStyle.Italic else FontStyle.Normal,
+                            fontFamily = when (styleKey) {
+                                "MONO" -> androidx.compose.ui.text.font.FontFamily.Monospace
+                                "SERIF" -> androidx.compose.ui.text.font.FontFamily.Serif
+                                else -> androidx.compose.ui.text.font.FontFamily.Default
+                            },
+                            brush = if (!isCharMix && parsedColors.size >= 2) androidx.compose.ui.graphics.Brush.linearGradient(parsedColors) else null
+                        )
+                        val solidColor = if (parsedColors.size == 1) parsedColors.first() else Color.White
+                        val textModifier = if (is3d) {
+                            Modifier.graphicsLayer(rotationX = 12f, rotationY = -10f, cameraDistance = 24f)
+                        } else Modifier
+                        if (sticker.title.isNotBlank()) {
+                            if (isCharMix && parsedColors.size >= 2) {
+                                Text(
+                                    text = androidx.compose.ui.text.buildAnnotatedString {
+                                        val bi = java.text.BreakIterator.getCharacterInstance().apply { setText(sticker.title) }
+                                        var start = bi.first()
+                                        var end = bi.next()
+                                        var idx = 0
+                                        while (end != java.text.BreakIterator.DONE) {
+                                            pushStyle(androidx.compose.ui.text.SpanStyle(color = parsedColors[idx % parsedColors.size]))
+                                            append(sticker.title.substring(start, end))
+                                            pop()
+                                            idx++
+                                            start = end
+                                            end = bi.next()
+                                        }
+                                    },
+                                    style = textStyle,
+                                    modifier = textModifier
+                                )
+                            } else {
+                                Text(
+                                    text = sticker.title,
+                                    color = if (parsedColors.size >= 2) Color.Unspecified else solidColor,
+                                    style = textStyle,
+                                    modifier = textModifier
+                                )
                             }
-                            if (sticker.body.isNotBlank()) {
-                                Text(sticker.body, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodyMedium)
-                            }
+                        }
+                        if (sticker.body.isNotBlank() && !sticker.body.startsWith("color:")) {
+                            Text(sticker.body, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodyMedium)
                         }
                     }
                     CanvasItemType.AUDIO_NOTE -> {
@@ -1801,21 +2199,63 @@ private fun CanvasItemView(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(item.title, color = fgColor, style = MaterialTheme.typography.titleSmall)
-                            Row {
-                                TextButton(onClick = { isMinimized = !isMinimized }) {
-                                    Text(if (isMinimized) "Expand" else "Min")
-                                }
-                                TextButton(onClick = { isFullscreen = true }) {
-                                    Text("\u26F6")
-                                }
+                            Text(
+                                item.title,
+                                color = fgColor,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                modifier = Modifier.weight(1f)
+                            )
+                            val compactPad = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                            val compactMod = Modifier.height(28.dp).defaultMinSize(minWidth = 1.dp, minHeight = 1.dp)
+                            if (!isMinimized && item.imageUri != null) {
+                                TextButton(
+                                    onClick = {
+                                        if (isPlaying) {
+                                            runCatching { videoPlayer.pause() }
+                                            isPlaying = false
+                                        } else {
+                                            runCatching { videoPlayer.start() }
+                                            isPlaying = true
+                                        }
+                                    },
+                                    contentPadding = compactPad,
+                                    modifier = compactMod
+                                ) { Text(if (isPlaying) "\u23F8" else "\u25B6") }
+                            }
+                            TextButton(onClick = { isMinimized = !isMinimized }, contentPadding = compactPad, modifier = compactMod) {
+                                Text(if (isMinimized) "Expand" else "Min", style = MaterialTheme.typography.labelSmall)
+                            }
+                            TextButton(onClick = { isFullscreen = true }, contentPadding = compactPad, modifier = compactMod) {
+                                Text("\u26F6")
                             }
                         }
                         if (!isMinimized && item.imageUri != null) {
+                            val localCtx = androidx.compose.ui.platform.LocalContext.current
+                            val (videoAspectRatio, videoRotation) = remember(item.imageUri) {
+                                var ratio = 1f
+                                var rot = 0f
+                                val retriever = android.media.MediaMetadataRetriever()
+                                runCatching {
+                                    retriever.setDataSource(localCtx, item.imageUri)
+                                    val vw = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                                    val vh = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                                    rot = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toFloatOrNull() ?: 0f
+                                    if (vw > 0 && vh > 0) {
+                                        val isRotated = rot == 90f || rot == 270f
+                                        val dispW = if (isRotated) vh.toFloat() else vw.toFloat()
+                                        val dispH = if (isRotated) vw.toFloat() else vh.toFloat()
+                                        ratio = (dispW / dispH).coerceIn(0.4f, 2.5f)
+                                    }
+                                }
+                                runCatching { retriever.release() }
+                                ratio to rot
+                            }
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .aspectRatio(1f)
+                                    .aspectRatio(videoAspectRatio)
+                                    .graphicsLayer(rotationZ = item.rotation)
                                     .background(Color.Black)
                                     .clip(androidx.compose.ui.graphics.RectangleShape),
                                 contentAlignment = Alignment.Center
@@ -1831,13 +2271,15 @@ private fun CanvasItemView(
                                                         videoPlayer.setSurface(android.view.Surface(st))
                                                         videoPlayer.setOnVideoSizeChangedListener { _, vw, vh ->
                                                             if (vw > 0 && vh > 0 && w > 0 && h > 0) {
-                                                                val scaleX = w.toFloat() / vw.toFloat()
-                                                                val scaleY = h.toFloat() / vh.toFloat()
-                                                                val maxScale = maxOf(scaleX, scaleY)
-                                                                val sx = (maxScale * vw) / w
-                                                                val sy = (maxScale * vh) / h
                                                                 val m = android.graphics.Matrix()
-                                                                m.setScale(sx, sy, w / 2f, h / 2f)
+                                                                if (videoRotation == 90f || videoRotation == 270f) {
+                                                                    m.setScale(h.toFloat() / w.toFloat(), w.toFloat() / h.toFloat(), w / 2f, h / 2f)
+                                                                    m.postRotate(videoRotation, w / 2f, h / 2f)
+                                                                } else {
+                                                                    val scale = minOf(w.toFloat() / vw.toFloat(), h.toFloat() / vh.toFloat())
+                                                                    m.setScale((scale * vw) / w, (scale * vh) / h, w / 2f, h / 2f)
+                                                                    if (videoRotation != 0f) m.postRotate(videoRotation, w / 2f, h / 2f)
+                                                                }
                                                                 setTransform(m)
                                                             }
                                                         }
@@ -1853,20 +2295,6 @@ private fun CanvasItemView(
                                     },
                                     modifier = Modifier.fillMaxSize()
                                 )
-                            }
-                            Button(
-                                onClick = {
-                                    if (isPlaying) {
-                                        runCatching { videoPlayer.pause() }
-                                        isPlaying = false
-                                    } else {
-                                        runCatching { videoPlayer.start() }
-                                        isPlaying = true
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(if (isPlaying) "\u23F8 Pause" else "\u25B6 Play Video")
                             }
                         }
                         if (isFullscreen && item.imageUri != null) {
@@ -1914,23 +2342,7 @@ private fun CanvasItemView(
                             onClick = {
                                 showLongPressMenu = false
                                 menuCategory = null
-                                val uriToSave = item.imageUri
-                                if (uriToSave != null) {
-                                    kotlin.concurrent.thread {
-                                        runCatching {
-                                            val bytes = saveCtx.contentResolver.openInputStream(uriToSave)?.use { it.readBytes() } ?: return@runCatching
-                                            val values = android.content.ContentValues().apply {
-                                                put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, "mitrava_${item.id}_${System.currentTimeMillis()}.jpg")
-                                                put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                                                    put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "${android.os.Environment.DIRECTORY_PICTURES}/Mitrava")
-                                                }
-                                            }
-                                            val outUri = saveCtx.contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@runCatching
-                                            saveCtx.contentResolver.openOutputStream(outUri)?.use { it.write(bytes) }
-                                        }
-                                    }
-                                }
+                                savePolaroidCardToGallery(saveCtx, item)
                             }
                         )
                     }}
@@ -2131,15 +2543,79 @@ private fun DoodleDialog(
     val strokes = remember { mutableStateListOf<DoodleStroke>() }
     var currentPoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
     var brushColor by remember { mutableStateOf(Color(0xFF22D3EE)) }
+    var brushWidth by remember { mutableStateOf(8f) }
+    var brushStyle by remember { mutableStateOf("SOLID") }
+    var gradientColors by remember { mutableStateOf<List<Color>?>(null) }
+
+    val solidColors = listOf(
+        Color(0xFF22D3EE), Color(0xFFF43F5E), Color(0xFFFBBF24), Color.White,
+        Color(0xFF34D399), Color(0xFFA78BFA), Color(0xFFFB923C), Color(0xFFF472B6),
+        Color(0xFF60A5FA), Color(0xFF111827)
+    )
+    val mixPresets = listOf(
+        "Sunset" to listOf(Color(0xFFFF512F), Color(0xFFDD2476)),
+        "Ocean" to listOf(Color(0xFF2193B0), Color(0xFF6DD5ED)),
+        "Neon" to listOf(Color(0xFF00F260), Color(0xFF0575E6)),
+        "Gold" to listOf(Color(0xFFF7971E), Color(0xFFFFD200))
+    )
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Doodle Canvas") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(Color(0xFF22D3EE), Color(0xFFF43F5E), Color(0xFFFBBF24), Color.White).forEach { c ->
-                        FilterChip(selected = brushColor == c, onClick = { brushColor = c }, label = { Text("â—", color = c) })
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 380.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Color / Mix", style = MaterialTheme.typography.labelSmall)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    solidColors.forEach { c ->
+                        FilterChip(
+                            selected = gradientColors == null && brushColor == c,
+                            onClick = {
+                                gradientColors = null
+                                brushColor = c
+                            },
+                            label = { Text("\u25CF", color = c) }
+                        )
+                    }
+                    mixPresets.forEach { (label, cols) ->
+                        FilterChip(
+                            selected = gradientColors == cols,
+                            onClick = {
+                                gradientColors = cols
+                                brushColor = cols.first()
+                            },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+                Text("Size", style = MaterialTheme.typography.labelSmall)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("Thin" to 4f, "Med" to 8f, "Thick" to 14f, "Bold" to 22f).forEach { (label, w) ->
+                        FilterChip(selected = brushWidth == w, onClick = { brushWidth = w }, label = { Text(label) })
+                    }
+                }
+                Text("Style", style = MaterialTheme.typography.labelSmall)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    listOf("SOLID" to "Solid", "DASHED" to "Dashed", "GLOW" to "Glow").forEach { (key, label) ->
+                        FilterChip(selected = brushStyle == key, onClick = { brushStyle = key }, label = { Text(label) })
+                    }
+                    if (strokes.isNotEmpty()) {
+                        TextButton(onClick = { strokes.removeAt(strokes.lastIndex) }) { Text("Undo") }
+                        TextButton(onClick = { strokes.clear() }) { Text("Clear") }
                     }
                 }
                 Canvas(
@@ -2147,7 +2623,7 @@ private fun DoodleDialog(
                         .fillMaxWidth()
                         .height(180.dp)
                         .background(Color(0xFF111827), RoundedCornerShape(8.dp))
-                        .pointerInput(brushColor) {
+                        .pointerInput(brushColor, brushWidth, brushStyle, gradientColors) {
                             detectDragGestures(
                                 onDragStart = { offset -> currentPoints = listOf(offset) },
                                 onDrag = { change, _ ->
@@ -2156,20 +2632,39 @@ private fun DoodleDialog(
                                 },
                                 onDragEnd = {
                                     if (currentPoints.size > 1) {
-                                        strokes.add(DoodleStroke(currentPoints, brushColor, 6f))
+                                        strokes.add(DoodleStroke(currentPoints, brushColor, brushWidth))
                                     }
                                     currentPoints = emptyList()
                                 }
                             )
                         }
                 ) {
-                    (strokes + listOf(DoodleStroke(currentPoints, brushColor, 6f))).forEach { stroke ->
+                    (strokes + listOf(DoodleStroke(currentPoints, brushColor, brushWidth))).forEach { stroke ->
                         if (stroke.points.size > 1) {
                             val path = Path().apply {
                                 moveTo(stroke.points.first().x, stroke.points.first().y)
                                 stroke.points.drop(1).forEach { lineTo(it.x, it.y) }
                             }
-                            drawPath(path, stroke.color, style = Stroke(stroke.strokeWidth, cap = StrokeCap.Round))
+                            val pathEffect = if (brushStyle == "DASHED") {
+                                androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(18f, 12f), 0f)
+                            } else null
+                            if (brushStyle == "GLOW") {
+                                drawPath(path, stroke.color.copy(alpha = 0.35f), style = Stroke(stroke.strokeWidth * 2.2f, cap = StrokeCap.Round))
+                            }
+                            val activeGrad = gradientColors
+                            if (activeGrad != null && activeGrad.size >= 2) {
+                                drawPath(
+                                    path,
+                                    androidx.compose.ui.graphics.Brush.linearGradient(activeGrad),
+                                    style = Stroke(stroke.strokeWidth, cap = StrokeCap.Round, pathEffect = pathEffect)
+                                )
+                            } else {
+                                drawPath(
+                                    path,
+                                    stroke.color,
+                                    style = Stroke(stroke.strokeWidth, cap = StrokeCap.Round, pathEffect = pathEffect)
+                                )
+                            }
                         }
                     }
                 }
@@ -2227,11 +2722,32 @@ internal fun PhotoAdjustDialog(
     onConfirm: (caption: String, filter: PhotoFilter, border: PolaroidBorder, zoom: Float, rotation: Float, offsetX: Float, offsetY: Float) -> Unit
 ) {
     val context = LocalContext.current
-    val bitmap = remember(uri) { loadOrientedBitmap(context, uri) }
+    val bitmap = rememberDisplayBitmap(context, uri)
     var zoom by remember { mutableFloatStateOf(1f) }
     var rotation by remember { mutableFloatStateOf(0f) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
+    androidx.compose.runtime.LaunchedEffect(bitmap) {
+        if (bitmap != null) {
+            runCatching {
+                val input = com.google.mlkit.vision.common.InputImage.fromBitmap(bitmap.asAndroidBitmap(), 0)
+                val detector = com.google.mlkit.vision.face.FaceDetection.getClient(
+                    com.google.mlkit.vision.face.FaceDetectorOptions.Builder()
+                        .setPerformanceMode(com.google.mlkit.vision.face.FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+                        .build()
+                )
+                detector.process(input).addOnSuccessListener { faces ->
+                    val face = faces.firstOrNull() ?: return@addOnSuccessListener
+                    val bw = bitmap.width.toFloat().coerceAtLeast(1f)
+                    val bh = bitmap.height.toFloat().coerceAtLeast(1f)
+                    val faceCenterX = face.boundingBox.centerX() / bw
+                    val faceCenterY = face.boundingBox.centerY() / bh
+                    offsetX = (0.5f - faceCenterX) * 120f
+                    offsetY = (0.5f - faceCenterY) * 120f
+                }
+            }
+        }
+    }
     var filter by remember { mutableStateOf(PhotoFilter.NORMAL) }
     var border by remember { mutableStateOf(PolaroidBorder.CLASSIC) }
     var caption by remember { mutableStateOf("") }
@@ -2241,37 +2757,64 @@ internal fun PhotoAdjustDialog(
         title = { Text("Adjust & Crop Photo") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(
+                androidx.compose.material3.Surface(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 180.dp, max = 320.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color.Black)
-                        .pointerInput(Unit) {
-                            detectDragGestures { change, drag ->
-                                change.consume()
-                                offsetX += drag.x
-                                offsetY += drag.y
-                            }
-                        },
-                    contentAlignment = Alignment.Center
+                        .width(210.dp)
+                        .align(Alignment.CenterHorizontally),
+                    shape = androidx.compose.ui.graphics.RectangleShape,
+                    color = border.color,
+                    shadowElevation = 6.dp
                 ) {
-                    if (bitmap != null) {
-                        Image(
-                            bitmap = bitmap,
-                            contentDescription = "Preview",
-                            contentScale = ContentScale.Fit,
-                            colorFilter = photoColorFilter(filter),
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Box(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer(
-                                    scaleX = zoom,
-                                    scaleY = zoom,
-                                    rotationZ = rotation,
-                                    translationX = offsetX,
-                                    translationY = offsetY
+                                .fillMaxWidth()
+                                .aspectRatio(1f)
+                                .clip(androidx.compose.ui.graphics.RectangleShape)
+                                .background(Color(0xFFE5E7EB))
+                                .pointerInput(Unit) {
+                                    detectDragGestures { change, drag ->
+                                        change.consume()
+                                        offsetX += drag.x
+                                        offsetY += drag.y
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (bitmap != null) {
+                                Image(
+                                    bitmap = bitmap,
+                                    contentDescription = "Preview",
+                                    contentScale = ContentScale.Crop,
+                                    alignment = Alignment.TopCenter,
+                                    colorFilter = photoColorFilter(filter),
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer(
+                                            scaleX = zoom,
+                                            scaleY = zoom,
+                                            rotationZ = rotation,
+                                            translationX = offsetX,
+                                            translationY = offsetY
+                                        )
                                 )
-                        )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 36.dp)
+                                .padding(top = 8.dp, bottom = 6.dp)
+                        ) {
+                            if (caption.isNotBlank()) {
+                                Text(
+                                    text = caption,
+                                    color = border.textColor,
+                                    fontStyle = FontStyle.Italic,
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                        }
                     }
                 }
                 Text("Crop Zoom: ${"%.1f".format(zoom)}x", style = MaterialTheme.typography.labelSmall)
@@ -2311,4 +2854,200 @@ internal fun PhotoAdjustDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
+}
+
+private fun savePolaroidCardToGallery(
+    context: android.content.Context,
+    item: CanvasItem,
+    snapshot: Bitmap? = null
+) {
+    val uriToSave = item.imageUri ?: return
+    val storagePermission = android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+    if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q &&
+        androidx.core.content.ContextCompat.checkSelfPermission(context, storagePermission) !=
+        android.content.pm.PackageManager.PERMISSION_GRANTED
+    ) {
+        (context as? android.app.Activity)?.let {
+            androidx.core.app.ActivityCompat.requestPermissions(it, arrayOf(storagePermission), 0)
+        }
+        android.widget.Toast.makeText(context, "Allow storage access, then save again", android.widget.Toast.LENGTH_LONG).show()
+        return
+    }
+    kotlin.concurrent.thread {
+        var insertedUri: android.net.Uri? = null
+        val saved = runCatching {
+            val outBmp = snapshot?.let { source ->
+                Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888).also { copy ->
+                    // The layer snapshot can be a hardware bitmap, which a software canvas can't draw.
+                    val readable = source.copy(Bitmap.Config.ARGB_8888, false)
+                    android.graphics.Canvas(copy).apply {
+                        drawColor(android.graphics.Color.WHITE)
+                        drawBitmap(readable, 0f, 0f, null)
+                    }
+                }
+            } ?: run {
+                val rawBmp = loadOrientedBitmap(context, uriToSave)?.asAndroidBitmap()
+                    ?: error("Unable to read the polaroid photo")
+                val cardW = 1050
+                val cardH = 1300
+                val pad = 50
+                val photoSize = cardW - pad * 2
+                val rendered = Bitmap.createBitmap(cardW, cardH, Bitmap.Config.ARGB_8888)
+                val canvas = android.graphics.Canvas(rendered)
+                canvas.drawColor(item.border.color.toArgb())
+
+                val scale = maxOf(photoSize.toFloat() / rawBmp.width, photoSize.toFloat() / rawBmp.height)
+                val drawW = rawBmp.width * scale
+                val drawH = rawBmp.height * scale
+                val dx = pad + (photoSize - drawW) / 2f + item.imageOffsetX * 3f
+                val dy = pad + (photoSize - drawH) / 2f + item.imageOffsetY * 3f
+                val dstRect = android.graphics.RectF(dx, dy, dx + drawW, dy + drawH)
+                val photoPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+                val cm = when (item.filter) {
+                PhotoFilter.BW -> android.graphics.ColorMatrix().apply { setSaturation(0f) }
+                PhotoFilter.SEPIA -> android.graphics.ColorMatrix(floatArrayOf(
+                    0.393f, 0.769f, 0.189f, 0f, 15f,
+                    0.349f, 0.686f, 0.168f, 0f, 5f,
+                    0.272f, 0.534f, 0.131f, 0f, 0f,
+                    0f, 0f, 0f, 1f, 0f
+                ))
+                PhotoFilter.WARM -> android.graphics.ColorMatrix(floatArrayOf(
+                    1.15f, 0f, 0f, 0f, 12f,
+                    0f, 1.05f, 0f, 0f, 6f,
+                    0f, 0f, 0.85f, 0f, 0f,
+                    0f, 0f, 0f, 1f, 0f
+                ))
+                PhotoFilter.COOL -> android.graphics.ColorMatrix(floatArrayOf(
+                    0.88f, 0f, 0f, 0f, 0f,
+                    0f, 1.0f, 0f, 0f, 5f,
+                    0f, 0f, 1.2f, 0f, 15f,
+                    0f, 0f, 0f, 1f, 0f
+                ))
+                    else -> null
+                }
+                if (cm != null) {
+                    photoPaint.colorFilter = android.graphics.ColorMatrixColorFilter(cm)
+                }
+                canvas.save()
+                canvas.clipRect(pad, pad, pad + photoSize, pad + photoSize)
+                canvas.drawBitmap(rawBmp, null, dstRect, photoPaint)
+                canvas.restore()
+
+                if (item.title.isNotBlank()) {
+                    val textPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                        color = item.border.textColor.toArgb()
+                        textSize = 54f
+                        typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.ITALIC)
+                    }
+                    canvas.drawText(item.title, pad.toFloat(), (pad + photoSize + 110).toFloat(), textPaint)
+                }
+
+                item.attachedStickers.filter { it.isImageSticker }.forEach { sticker ->
+                    val stickerBmp = sticker.imageUri?.let { loadOrientedBitmap(context, it) }?.asAndroidBitmap()
+                        ?: return@forEach
+                    val box = 160f * 3f
+                    val fit = minOf(box / stickerBmp.width, box / stickerBmp.height) * sticker.scale
+                    val halfW = stickerBmp.width * fit / 2f
+                    val halfH = stickerBmp.height * fit / 2f
+                    val cx = sticker.x * 3f + pad + box / 2f
+                    val cy = sticker.y * 3f + pad + box / 2f
+                    canvas.save()
+                    canvas.rotate(sticker.rotation, cx, cy)
+                    canvas.drawBitmap(
+                        stickerBmp,
+                        null,
+                        android.graphics.RectF(cx - halfW, cy - halfH, cx + halfW, cy + halfH),
+                        android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+                    )
+                    canvas.restore()
+                }
+
+                item.attachedStickers.filter { !it.isImageSticker && it.title.isNotBlank() }.forEach { sticker ->
+                    val stickerPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                        color = android.graphics.Color.WHITE
+                        textSize = 64f * sticker.scale
+                    }
+                    canvas.drawText(
+                        sticker.title,
+                        sticker.x * 3f + pad,
+                        sticker.y * 3f + pad + 64f,
+                        stickerPaint
+                    )
+                }
+                rendered
+            }
+
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, "mitrava_polaroid_${item.id}_${System.currentTimeMillis()}.jpg")
+                put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "${android.os.Environment.DIRECTORY_PICTURES}/Mitrava")
+                }
+            }
+            insertedUri = context.contentResolver.insert(
+                android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                values
+            ) ?: error("Unable to create gallery item")
+            val wrote = context.contentResolver.openOutputStream(insertedUri)?.use { out ->
+                outBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            } ?: false
+            check(wrote) { "Unable to write gallery item" }
+        }.onFailure {
+            insertedUri?.let { context.contentResolver.delete(it, null, null) }
+        }.isSuccess
+
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            android.widget.Toast.makeText(
+                context,
+                if (saved) "Saved to Gallery" else "Could not save to Gallery",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+}
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawDoodleStrokes(strokes: List<DoodleStroke>) {
+    val allPoints = strokes.flatMap { it.points }
+    if (allPoints.isEmpty()) return
+
+    var minX = Float.POSITIVE_INFINITY
+    var minY = Float.POSITIVE_INFINITY
+    var maxX = Float.NEGATIVE_INFINITY
+    var maxY = Float.NEGATIVE_INFINITY
+    allPoints.forEach { pt ->
+        if (pt.x < minX) minX = pt.x
+        if (pt.y < minY) minY = pt.y
+        if (pt.x > maxX) maxX = pt.x
+        if (pt.y > maxY) maxY = pt.y
+    }
+
+    val srcW = (maxX - minX).coerceAtLeast(1f)
+    val srcH = (maxY - minY).coerceAtLeast(1f)
+    val pad = 8f
+    val availW = (size.width - pad * 2f).coerceAtLeast(1f)
+    val availH = (size.height - pad * 2f).coerceAtLeast(1f)
+    val scale = minOf(availW / srcW, availH / srcH).coerceAtMost(1f)
+    val offsetX = (size.width - srcW * scale) / 2f - minX * scale
+    val offsetY = (size.height - srcH * scale) / 2f - minY * scale
+
+    strokes.forEach { stroke ->
+        if (stroke.points.size > 1) {
+            val path = Path().apply {
+                val first = stroke.points.first()
+                moveTo(first.x * scale + offsetX, first.y * scale + offsetY)
+                stroke.points.drop(1).forEach { pt ->
+                    lineTo(pt.x * scale + offsetX, pt.y * scale + offsetY)
+                }
+            }
+            drawPath(
+                path = path,
+                color = stroke.color,
+                style = Stroke(
+                    width = (stroke.strokeWidth * scale).coerceAtLeast(1.5f),
+                    cap = StrokeCap.Round,
+                    join = androidx.compose.ui.graphics.StrokeJoin.Round
+                )
+            )
+        }
+    }
 }

@@ -70,6 +70,24 @@ fun CameraScreen(
 
     val imageCapture = remember { ImageCapture.Builder().build() }
 
+    // Keep the capture rotation in sync with how the user physically holds the phone,
+    // so landscape / upside-down shots are saved exactly as framed.
+    DisposableEffect(imageCapture) {
+        val listener = object : android.view.OrientationEventListener(context) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                imageCapture.targetRotation = when (orientation) {
+                    in 45 until 135 -> android.view.Surface.ROTATION_270
+                    in 135 until 225 -> android.view.Surface.ROTATION_180
+                    in 225 until 315 -> android.view.Surface.ROTATION_90
+                    else -> android.view.Surface.ROTATION_0
+                }
+            }
+        }
+        listener.enable()
+        onDispose { listener.disable() }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -117,7 +135,6 @@ fun CameraScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .graphicsLayer(scaleX = if (useFrontCamera) -1f else 1f)
             ) {
                 AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
             }
@@ -133,7 +150,14 @@ fun CameraScreen(
             Button(
                 onClick = {
                     val file = File(context.cacheDir, "mitrava_${System.currentTimeMillis()}.jpg")
-                    val output = ImageCapture.OutputFileOptions.Builder(file).build()
+                    // PreviewView already mirrors the front camera; mirror the saved
+                    // selfie too so it matches exactly what the user saw on screen.
+                    val metadata = ImageCapture.Metadata().apply {
+                        isReversedHorizontal = useFrontCamera
+                    }
+                    val output = ImageCapture.OutputFileOptions.Builder(file)
+                        .setMetadata(metadata)
+                        .build()
                     imageCapture.takePicture(
                         output,
                         ContextCompat.getMainExecutor(context),
@@ -166,7 +190,7 @@ fun CameraScreen(
                         imageUri = uri,
                         border = border,
                         filter = filter,
-                        scale = zoom,
+                        scale = 1f,
                         rotation = rotation,
                         imageOffsetX = offsetX,
                         imageOffsetY = offsetY

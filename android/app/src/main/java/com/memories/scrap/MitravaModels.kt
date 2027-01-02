@@ -68,6 +68,7 @@ data class CanvasItem(
     val y: Float = 80f,
     val scale: Float = 1f,
     val rotation: Float = 0f,
+    val innerRotation: Float = 0f,
     val imageUri: Uri? = null,
     val border: PolaroidBorder = PolaroidBorder.CLASSIC,
     val filter: PhotoFilter = PhotoFilter.NORMAL,
@@ -81,6 +82,11 @@ data class CanvasItem(
     val timestamp: String = "Just now",
     val dateKey: String = ""
 )
+
+/** True for stickers whose content is a picture, so the title is only a label and must not be drawn in its place. */
+val CanvasItem.isImageSticker: Boolean
+    get() = imageUri != null || type == CanvasItemType.POLAROID ||
+        (type == CanvasItemType.EMOJI_STICKER && (title == "AI Cutout" || title == "Sticker"))
 
 data class CanvasConnection(
     val id: Int,
@@ -114,9 +120,41 @@ data class SyncQueueEntry(
     val status: String
 )
 
-fun loadOrientedBitmap(context: Context, uri: Uri): ImageBitmap? = runCatching {
+private val displayBitmapCache = object : android.util.LruCache<String, ImageBitmap>(
+    (Runtime.getRuntime().maxMemory() / 1024L / 8L).toInt()
+) {
+    override fun sizeOf(key: String, value: ImageBitmap): Int = value.width * value.height * 4 / 1024
+}
+
+/** Decodes off the UI thread at screen-friendly size; returns null until the image is ready. */
+@androidx.compose.runtime.Composable
+fun rememberDisplayBitmap(context: Context, uri: Uri?): ImageBitmap? {
+    val cacheKey = uri?.toString()
+    val state = androidx.compose.runtime.remember(cacheKey) {
+        androidx.compose.runtime.mutableStateOf(cacheKey?.let { displayBitmapCache.get(it) })
+    }
+    androidx.compose.runtime.LaunchedEffect(cacheKey) {
+        if (uri != null && cacheKey != null && state.value == null) {
+            state.value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                loadOrientedBitmap(context, uri, maxSide = 1440)?.also { displayBitmapCache.put(cacheKey, it) }
+            }
+        }
+    }
+    return state.value
+}
+
+fun loadOrientedBitmap(context: Context, uri: Uri, maxSide: Int = Int.MAX_VALUE): ImageBitmap? = runCatching {
+    val options = BitmapFactory.Options()
+    if (maxSide != Int.MAX_VALUE) {
+        options.inJustDecodeBounds = true
+        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+        var sample = 1
+        while (maxOf(options.outWidth, options.outHeight) / sample > maxSide) sample *= 2
+        options.inSampleSize = sample
+        options.inJustDecodeBounds = false
+    }
     val raw = context.contentResolver.openInputStream(uri)?.use {
-        BitmapFactory.decodeStream(it)
+        BitmapFactory.decodeStream(it, null, options)
     } ?: return@runCatching null
     val orientation = context.contentResolver.openInputStream(uri)?.use {
         ExifInterface(it).getAttributeInt(

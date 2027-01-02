@@ -471,7 +471,7 @@ class MitravaStore(context: Context) {
                     }
                 }
             android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    liveCanvasMembers[spaceId] = liveIds
+                    if (liveCanvasMembers[spaceId] != liveIds) liveCanvasMembers[spaceId] = liveIds
                 }
                 resolveMemberNames(liveIds)
             }
@@ -487,27 +487,53 @@ class MitravaStore(context: Context) {
                 val border = runCatching { PolaroidBorder.valueOf(obj.optString("border")) }.getOrDefault(PolaroidBorder.CLASSIC)
                 val filter = runCatching { PhotoFilter.valueOf(obj.optString("filter")) }.getOrDefault(PhotoFilter.NORMAL)
                 val r2Key = obj.optString("r2Key").takeIf { it.isNotBlank() }
-                val localItemFile = java.io.File(appContext.cacheDir, "item_${spaceId}_${itemId}.jpg")
+                val ext = when (type) {
+                    CanvasItemType.VIDEO_NOTE -> "mp4"
+                    CanvasItemType.AUDIO_NOTE -> "m4a"
+                    else -> "jpg"
+                }
+                val localFileName = "item_${spaceId}_${itemId}.$ext"
+                val localItemFile = java.io.File(appContext.cacheDir, localFileName)
                 val initialUri = if (localItemFile.exists()) Uri.fromFile(localItemFile) else null
                 val attachedArr = obj.optJSONArray("attachedStickers")
+                val stickerDownloads = mutableListOf<Triple<Int, String, String>>()
                 val attachedList = buildList {
                     if (attachedArr != null) {
                         for (sIdx in 0 until attachedArr.length()) {
                             val sObj = attachedArr.optJSONObject(sIdx) ?: continue
                             val sType = runCatching { CanvasItemType.valueOf(sObj.optString("type")) }.getOrNull() ?: continue
-                            add(
+                            val sId = sObj.optInt("id")
+                            val sExt = when (sType) {
+                                CanvasItemType.VIDEO_NOTE -> "mp4"
+                                CanvasItemType.AUDIO_NOTE -> "m4a"
+                                else -> "jpg"
+                            }
+                            val sFileName = "item_${spaceId}_${sId}.$sExt"
+                            val sFile = java.io.File(appContext.cacheDir, sFileName)
+                            val parsed =
                                 CanvasItem(
-                                    id = sObj.optInt("id"),
+                                    id = sId,
                                     type = sType,
+                                    imageUri = if (sFile.exists()) Uri.fromFile(sFile) else null,
+                                    innerRotation = sObj.optDouble("innerRotation", 0.0).toFloat(),
+                                    border = runCatching { PolaroidBorder.valueOf(sObj.optString("border")) }.getOrDefault(PolaroidBorder.CLASSIC),
+                                    filter = runCatching { PhotoFilter.valueOf(sObj.optString("filter")) }.getOrDefault(PhotoFilter.NORMAL),
                                     title = sObj.optString("title"),
                                     body = sObj.optString("body"),
                                     author = sObj.optString("author", "You"),
                                     x = sObj.optDouble("x", 0.0).toFloat(),
                                     y = sObj.optDouble("y", 0.0).toFloat(),
                                     scale = sObj.optDouble("scale", 1.0).toFloat(),
-                                    rotation = sObj.optDouble("rotation", 0.0).toFloat()
+                                    rotation = sObj.optDouble("rotation", 0.0).toFloat(),
+                                    doodleStrokes = parseDoodleStrokes(sObj.optJSONArray("doodleStrokes"))
                                 )
-                            )
+                            add(parsed)
+                            if (parsed.imageUri == null) {
+                                // Boards saved before attached stickers carried r2Key still have the upload under the derived key.
+                                val sKey = sObj.optString("r2Key").takeIf { it.isNotBlank() }
+                                    ?: "rooms/$spaceId/item_$sId.enc".takeIf { parsed.isImageSticker }
+                                if (sKey != null) stickerDownloads.add(Triple(sId, sKey, sFileName))
+                            }
                         }
                     }
                 }
@@ -521,6 +547,7 @@ class MitravaStore(context: Context) {
                     y = obj.optDouble("y", 80.0).toFloat(),
                     scale = obj.optDouble("scale", 1.0).toFloat(),
                     rotation = obj.optDouble("rotation", 0.0).toFloat(),
+                    innerRotation = obj.optDouble("innerRotation", 0.0).toFloat(),
                     imageUri = initialUri,
                     border = border,
                     filter = filter,
@@ -546,24 +573,53 @@ class MitravaStore(context: Context) {
                         }
                     },
                     attachedStickers = attachedList,
+                    doodleStrokes = parseDoodleStrokes(obj.optJSONArray("doodleStrokes")),
                     dateKey = obj.optString("dateKey").ifBlank { todayDateKey() }
                 )
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                     val list = spaceItems.getOrPut(spaceId) { mutableStateListOf() }
+                    // An item can move between the board and a photo, so look for its local image in both places.
+                    val localUris = list.flatMap { listOf(it) + it.attachedStickers }
+                        .mapNotNull { local -> local.imageUri?.let { local.id to it } }
+                        .toMap()
+                    val merged = item.copy(
+                        imageUri = localUris[itemId] ?: item.imageUri,
+                        attachedStickers = item.attachedStickers.map { it.copy(imageUri = localUris[it.id] ?: it.imageUri) }
+                    )
                     val existingIdx = list.indexOfFirst { it.id == itemId }
                     if (existingIdx < 0) {
-                        list.add(item)
-                    } else {
-                        val existing = list[existingIdx]
-                        list[existingIdx] = item.copy(imageUri = existing.imageUri ?: item.imageUri)
+                        list.add(merged)
+                    } else if (list[existingIdx] != merged) {
+                        // Writing an identical item would still recompose the whole canvas.
+                        list[existingIdx] = merged
                     }
                     if (itemId >= nextId) nextId = itemId + 1
                     if (r2Key != null) pendingR2Uploads.remove(itemId)
                 }
+                stickerDownloads.forEach { (stickerId, objectKey, fileName) ->
+                    fetchAndDecryptToCache(spaceId = spaceId, objectKey = objectKey, targetFileName = fileName) { uri ->
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            val list = spaceItems[spaceId] ?: return@post
+                            list.indices.forEach { i ->
+                                val current = list[i]
+                                if (current.id == stickerId) {
+                                    list[i] = current.copy(imageUri = uri)
+                                } else if (current.attachedStickers.any { it.id == stickerId }) {
+                                    list[i] = current.copy(
+                                        attachedStickers = current.attachedStickers.map {
+                                            if (it.id == stickerId) it.copy(imageUri = uri) else it
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 if (initialUri == null && r2Key != null) {
                     fetchAndDecryptToCache(
+                        spaceId = spaceId,
                         objectKey = r2Key,
-                        targetFileName = "item_${spaceId}_${itemId}.jpg",
+                        targetFileName = localFileName,
                         onFailed = {
                             android.os.Handler(android.os.Looper.getMainLooper()).post {
                                 spaceItems[spaceId]?.removeAll { it.id == itemId && it.imageUri == null }
@@ -850,8 +906,9 @@ class MitravaStore(context: Context) {
     private var cachedKeyPassphrase: String? = null
     private var cachedSecretKey: javax.crypto.spec.SecretKeySpec? = null
 
-    private fun getEncryptionKey(): javax.crypto.spec.SecretKeySpec {
-        val pass = activeSpaceId.ifBlank { userName.ifBlank { "guest" } }
+    @Synchronized
+    private fun getEncryptionKey(spaceId: String = activeSpaceId): javax.crypto.spec.SecretKeySpec {
+        val pass = spaceId.ifBlank { userName.ifBlank { "guest" } }
         val existing = cachedSecretKey
         if (existing != null && cachedKeyPassphrase == pass) return existing
         return MitravaCrypto.deriveKey(pass, "mitrava-salt-v1".toByteArray()).also {
@@ -881,6 +938,7 @@ class MitravaStore(context: Context) {
     }
 
     private fun fetchAndDecryptToCache(
+        spaceId: String,
         objectKey: String,
         targetFileName: String,
         onFailed: () -> Unit = {},
@@ -896,13 +954,15 @@ class MitravaStore(context: Context) {
                     }
                     return@downloadFromR2
                 }
-                val key = getEncryptionKey()
+                // Use the file's own room, which may no longer be the open one.
+                val key = getEncryptionKey(spaceId)
                 val decrypted = runCatching { MitravaCrypto.decryptBytes(encrypted, key) }.getOrNull() ?: run {
                     onFailed()
                     return@downloadFromR2
                 }
                 val file = java.io.File(appContext.cacheDir, targetFileName)
                 runCatching { file.writeBytes(decrypted) }.onSuccess {
+                    trimMediaCacheIfNeeded()
                     onUriReady(Uri.fromFile(file))
                 }.onFailure {
                     onFailed()
@@ -910,6 +970,36 @@ class MitravaStore(context: Context) {
             }
         }
         attemptDownload(1)
+    }
+
+    private fun trimMediaCacheIfNeeded(maxBytes: Long = 200L * 1024L * 1024L) {
+        runCatching {
+            // Photo stickers, voice notes and camera shots created on this phone.
+            val localPrefixes = listOf("cutout_", "voice_", "mitrava_")
+            val files = appContext.cacheDir.listFiles { f ->
+                f.isFile && (f.name.startsWith("item_") || localPrefixes.any { f.name.startsWith(it) })
+            }?.sortedBy { it.lastModified() } ?: return
+            var total = files.sumOf { it.length() }
+            if (total <= maxBytes) return
+            val inUse = (
+                spaceItems.values.toList()
+                    .flatMap { it.toList() }
+                    .flatMap { listOf(it) + it.attachedStickers }
+                    .mapNotNull { it.imageUri?.lastPathSegment } +
+                    capturedGallery.toList().mapNotNull { it.lastPathSegment }
+                ).toSet()
+            // A new local file may not be on a board or copied to the upload queue yet.
+            val recentCutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+            for (f in files) {
+                if (total <= maxBytes) break
+                if (f.name in inUse) continue
+                if (!f.name.startsWith("item_") && f.lastModified() > recentCutoff) continue
+                val len = f.length()
+                if (f.delete()) {
+                    total -= len
+                }
+            }
+        }
     }
 
     private val mediaUploadExecutor = java.util.concurrent.Executors.newFixedThreadPool(2)
@@ -961,17 +1051,31 @@ class MitravaStore(context: Context) {
         selectedDateKey = sdf.format(cal.time)
     }
 
+    /** Unscaled on-screen heights in px, reported by the canvas. */
+    val itemHeights = mutableMapOf<Int, Float>()
+
+    private fun visualBottom(item: CanvasItem): Float {
+        val height = itemHeights[item.id] ?: (appContext.resources.displayMetrics.density * when (item.type) {
+            CanvasItemType.POLAROID -> 286f
+            CanvasItemType.EMOJI_STICKER -> 160f
+            CanvasItemType.DOODLE -> 120f
+            CanvasItemType.VIDEO_NOTE -> 210f
+            CanvasItemType.AUDIO_NOTE -> 190f
+            CanvasItemType.TEXT_STICKER -> 72f
+        })
+        // Items scale around their center.
+        return item.y + height * (1f + item.scale) / 2f
+    }
+
     fun addCanvasItem(item: CanvasItem): CanvasItem {
         if (isCurrentUserBlockedInSpace(activeSpace())) return item
         val list = itemsForActiveSpace()
         val targetDate = item.dateKey.ifBlank { selectedDateKey }
-        val lastItem = list.lastOrNull { it.dateKey == targetDate }
-        val placedX = lastItem?.x ?: item.x
-        val placedY = if (lastItem != null) {
-            lastItem.y + (lastItem.scale * 320f).coerceAtLeast(160f)
-        } else {
-            item.y
-        }
+        // The lowest item on screen, which is not necessarily the last one in the list.
+        val lowest = list.filter { it.dateKey.ifBlank { todayDateKey() } == targetDate }
+            .maxByOrNull { visualBottom(it) }
+        val placedX = lowest?.x ?: item.x
+        val placedY = lowest?.let { visualBottom(it) + 16f * appContext.resources.displayMetrics.density } ?: item.y
         val itemId = java.util.concurrent.ThreadLocalRandom.current().nextInt(100_000, Int.MAX_VALUE)
         val withId = item.copy(
             id = itemId,
@@ -1042,7 +1146,6 @@ class MitravaStore(context: Context) {
                     override fun onChanged(value: List<androidx.work.WorkInfo>) {
                         val state = value.firstOrNull()?.state ?: return
                         if (state.isFinished) {
-                            pendingR2Uploads.clear()
                             liveData.removeObserver(this)
                             if (state == androidx.work.WorkInfo.State.SUCCEEDED && activeSpaceId == targetSpaceId) {
                                 r2Status = "Encrypted media uploaded to R2"
@@ -1113,9 +1216,24 @@ class MitravaStore(context: Context) {
                             put("y", s.y.toDouble())
                             put("scale", s.scale.toDouble())
                             put("rotation", s.rotation.toDouble())
+                            put("innerRotation", s.innerRotation.toDouble())
+                            put("border", s.border.name)
+                            put("filter", s.filter.name)
+                            if (s.isImageSticker && !pendingR2Uploads.containsKey(s.id)) {
+                                put("r2Key", "rooms/$spaceId/item_${s.id}.enc")
+                            }
+                            if (s.doodleStrokes.isNotEmpty()) {
+                                put("doodleStrokes", serializeDoodleStrokes(s.doodleStrokes))
+                            }
                         })
                     }
                     put("attachedStickers", stickersArr)
+                }
+                if (item.doodleStrokes.isNotEmpty()) {
+                    put("doodleStrokes", serializeDoodleStrokes(item.doodleStrokes))
+                }
+                if (item.innerRotation != 0f) {
+                    put("innerRotation", item.innerRotation.toDouble())
                 }
             }
             elements.put(item.id.toString(), obj)
@@ -1247,28 +1365,67 @@ class MitravaStore(context: Context) {
         }
     }
 
+    fun updateItemInnerRotation(itemId: Int, rotationDelta: Float) {
+        val list = itemsForActiveSpace()
+        val idx = list.indexOfFirst { it.id == itemId }
+        if (idx >= 0) {
+            val item = list[idx]
+            list[idx] = item.copy(innerRotation = item.innerRotation + rotationDelta)
+            syncHandler.removeCallbacks(syncRunnable)
+            syncHandler.postDelayed(syncRunnable, 500L)
+        }
+    }
+
     fun findOverlappingPhotoId(
         itemId: Int,
         photoWidthPx: Float = 600f,
-        photoHeightPx: Float = 750f
+        photoHeightPx: Float = 750f,
+        measuredSize: (Int) -> Pair<Float, Float>? = { null }
     ): Int? {
         val list = itemsForActiveSpace()
         val item = list.firstOrNull { it.id == itemId } ?: return null
         if (item.type != CanvasItemType.EMOJI_STICKER &&
             item.type != CanvasItemType.TEXT_STICKER &&
-            item.type != CanvasItemType.DOODLE
+            item.type != CanvasItemType.DOODLE &&
+            item.type != CanvasItemType.POLAROID
         ) return null
 
-        val cx = item.x + 120f * item.scale
-        val cy = item.y + 80f * item.scale
-        return list.lastOrNull { p ->
-            p.type == CanvasItemType.POLAROID &&
-                cx >= p.x - 40f && cx <= p.x + photoWidthPx * p.scale + 40f &&
-                cy >= p.y - 40f && cy <= p.y + photoHeightPx * p.scale + 40f
+        val (itemW, itemH) = measuredSize(item.id) ?: when (item.type) {
+            CanvasItemType.EMOJI_STICKER -> 160f to 160f
+            CanvasItemType.DOODLE -> 360f to 240f
+            CanvasItemType.TEXT_STICKER -> 360f to 160f
+            CanvasItemType.POLAROID -> photoWidthPx to photoHeightPx
+            else -> 240f to 160f
+        }
+        val cx = item.x + itemW / 2f
+        val cy = item.y + itemH / 2f
+        val itemDate = item.dateKey.ifBlank { todayDateKey() }
+        // The canvas draws earlier polaroids on top, so the first match is the topmost.
+        return list.firstOrNull { p ->
+            if (p.id == itemId || p.type != CanvasItemType.POLAROID) return@firstOrNull false
+            if (p.dateKey.ifBlank { todayDateKey() } != itemDate) return@firstOrNull false
+            val (targetW, targetH) = measuredSize(p.id) ?: (photoWidthPx to photoHeightPx)
+            val dx = cx - (p.x + targetW / 2f)
+            val dy = cy - (p.y + targetH / 2f)
+            val rad = Math.toRadians(p.rotation.toDouble())
+            val cos = kotlin.math.cos(rad).toFloat()
+            val sin = kotlin.math.sin(rad).toFloat()
+            kotlin.math.abs(dx * cos + dy * sin) <= targetW * p.scale / 2f &&
+                kotlin.math.abs(dy * cos - dx * sin) <= targetH * p.scale / 2f
         }?.id
     }
 
-    fun attachItemToPhoto(itemId: Int, photoId: Int) {
+    /**
+     * Attaches [itemId] onto [photoId]. Both items are transformed (scale/rotation) around
+     * their own center, so the math is done center-to-center to keep the sticker exactly
+     * where the user dropped it, anywhere on the photo or its frame.
+     */
+    fun attachItemToPhoto(
+        itemId: Int,
+        photoId: Int,
+        photoSize: Pair<Float, Float> = 0f to 0f,
+        itemSize: Pair<Float, Float> = 0f to 0f
+    ) {
         val list = itemsForActiveSpace()
         val itemIdx = list.indexOfFirst { it.id == itemId }
         val photoIdx = list.indexOfFirst { it.id == photoId }
@@ -1276,18 +1433,20 @@ class MitravaStore(context: Context) {
 
         val item = list[itemIdx]
         val photo = list[photoIdx]
-        val dx = item.x - photo.x
-        val dy = item.y - photo.y
+        val (pw, ph) = photoSize
+        val (iw, ih) = itemSize
+        val dx = (item.x + iw / 2f) - (photo.x + pw / 2f)
+        val dy = (item.y + ih / 2f) - (photo.y + ph / 2f)
         val rad = Math.toRadians((-photo.rotation).toDouble())
         val cos = kotlin.math.cos(rad).toFloat()
         val sin = kotlin.math.sin(rad).toFloat()
-        val rx = dx * cos - dy * sin
-        val ry = dx * sin + dy * cos
         val pScale = photo.scale.coerceAtLeast(0.1f)
+        val rx = (dx * cos - dy * sin) / pScale
+        val ry = (dx * sin + dy * cos) / pScale
 
         val attached = item.copy(
-            x = rx / pScale,
-            y = ry / pScale,
+            x = pw / 2f + rx - iw / 2f,
+            y = ph / 2f + ry - ih / 2f,
             scale = (item.scale / pScale).coerceIn(0.2f, 4.0f),
             rotation = item.rotation - photo.rotation
         )
@@ -1296,21 +1455,28 @@ class MitravaStore(context: Context) {
         syncBoardStateToPocketBase()
     }
 
-    fun detachStickerFromPhoto(photoId: Int, stickerId: Int) {
+    fun detachStickerFromPhoto(
+        photoId: Int,
+        stickerId: Int,
+        photoSize: Pair<Float, Float> = 0f to 0f,
+        itemSize: Pair<Float, Float> = 0f to 0f
+    ) {
         val list = itemsForActiveSpace()
         val photoIdx = list.indexOfFirst { it.id == photoId }
         if (photoIdx < 0) return
         val photo = list[photoIdx]
         val sticker = photo.attachedStickers.firstOrNull { it.id == stickerId } ?: return
 
+        val (pw, ph) = photoSize
+        val (iw, ih) = itemSize
         val pScale = photo.scale
         val rad = Math.toRadians(photo.rotation.toDouble())
         val cos = kotlin.math.cos(rad).toFloat()
         val sin = kotlin.math.sin(rad).toFloat()
-        val rx = sticker.x * pScale
-        val ry = sticker.y * pScale
-        val absX = photo.x + (rx * cos - ry * sin)
-        val absY = photo.y + (rx * sin + ry * cos)
+        val rx = (sticker.x + iw / 2f - pw / 2f) * pScale
+        val ry = (sticker.y + ih / 2f - ph / 2f) * pScale
+        val absX = photo.x + pw / 2f + (rx * cos - ry * sin) - iw / 2f
+        val absY = photo.y + ph / 2f + (rx * sin + ry * cos) - ih / 2f
 
         val detached = sticker.copy(
             x = absX,
@@ -1436,6 +1602,8 @@ class MitravaStore(context: Context) {
 
     fun pruneLocalCache(maxAgeDays: Int = 7) {
         kotlin.concurrent.thread {
+            // Also trim here, so files created on this phone are capped even if nothing is downloaded.
+            trimMediaCacheIfNeeded()
             val cutoff = System.currentTimeMillis() - maxAgeDays * 24L * 60L * 60L * 1000L
             appContext.filesDir.listFiles()?.forEach { file ->
                 if (file.isFile && file.lastModified() < cutoff) {
@@ -1459,5 +1627,54 @@ class MitravaStore(context: Context) {
         }
         val key = MitravaCrypto.deriveKey(userName.ifBlank { "guest" }, "mitrava-salt-v1".toByteArray())
         return MitravaCrypto.encrypt(raw, key)
+    }
+
+    private fun serializeDoodleStrokes(strokes: List<DoodleStroke>): org.json.JSONArray {
+        val arr = org.json.JSONArray()
+        strokes.forEach { stroke ->
+            val ptsArr = org.json.JSONArray()
+            stroke.points.forEach { pt ->
+                ptsArr.put(org.json.JSONObject().apply {
+                    put("x", pt.x.toDouble())
+                    put("y", pt.y.toDouble())
+                })
+            }
+            arr.put(org.json.JSONObject().apply {
+                put("color", (stroke.color.value shr 32).toInt())
+                put("width", stroke.strokeWidth.toDouble())
+                put("points", ptsArr)
+            })
+        }
+        return arr
+    }
+
+    private fun parseDoodleStrokes(arr: org.json.JSONArray?): List<DoodleStroke> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val ptsArr = obj.optJSONArray("points") ?: continue
+                val pts = buildList {
+                    for (j in 0 until ptsArr.length()) {
+                        val pObj = ptsArr.optJSONObject(j) ?: continue
+                        add(
+                            androidx.compose.ui.geometry.Offset(
+                                pObj.optDouble("x", 0.0).toFloat(),
+                                pObj.optDouble("y", 0.0).toFloat()
+                            )
+                        )
+                    }
+                }
+                if (pts.size > 1) {
+                    add(
+                        DoodleStroke(
+                            points = pts,
+                            color = androidx.compose.ui.graphics.Color(obj.optInt("color", android.graphics.Color.WHITE)),
+                            strokeWidth = obj.optDouble("width", 6.0).toFloat()
+                        )
+                    )
+                }
+            }
+        }
     }
 }

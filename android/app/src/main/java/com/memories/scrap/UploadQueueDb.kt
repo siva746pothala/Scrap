@@ -121,7 +121,9 @@ class UploadQueueDb private constructor(context: Context) :
                 val dir = File(context.filesDir, "pending_uploads").apply { mkdirs() }
                 val dest = File(dir, objectKey.replace("/", "_"))
                 val mime = context.contentResolver.getType(uri).orEmpty()
-                val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+                val raw = (if (uri.scheme == "file") uri.path?.let { File(it).takeIf { f -> f.exists() }?.readBytes() } else null)
+                    ?: context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: return null
                 val outBytes = if (mime.startsWith("image/") && !mime.contains("png", ignoreCase = true) && raw.size > 120_000) {
                     val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
